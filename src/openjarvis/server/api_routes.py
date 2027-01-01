@@ -1446,6 +1446,95 @@ async def update_behavior_rules(body: BehaviorUpdateRequest) -> Dict[str, Any]:
         raise HTTPException(status_code=500, detail=f"Failed to save behavior rules: {exc}")
 
 
+# ---- MONSTAH!!! Live System Stats (CPU & Memory) ----
+@behavior_router.get("/system/stats")
+async def get_system_stats() -> Dict[str, Any]:
+    try:
+        import psutil
+
+        vm = psutil.virtual_memory()
+        cpu = psutil.cpu_percent(interval=None)
+        return {
+            "cpu_percent": round(float(cpu), 1),
+            "memory_percent": round(float(vm.percent), 1),
+            "memory_used_gb": round(vm.used / (1024 ** 3), 1),
+            "memory_total_gb": round(vm.total / (1024 ** 3), 1),
+        }
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to read system stats: {exc}")
+
+
+@behavior_router.post("/system/refresh-memory")
+async def refresh_system_memory() -> Dict[str, Any]:
+    try:
+        import gc
+        import psutil
+
+        freed_objects = gc.collect()
+        vm = psutil.virtual_memory()
+        cpu = psutil.cpu_percent(interval=0.1)
+        return {
+            "status": "refreshed",
+            "freed_objects": freed_objects,
+            "cpu_percent": round(float(cpu), 1),
+            "memory_percent": round(float(vm.percent), 1),
+            "memory_used_gb": round(vm.used / (1024 ** 3), 1),
+            "memory_total_gb": round(vm.total / (1024 ** 3), 1),
+        }
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to refresh memory: {exc}")
+
+
+@behavior_router.get("/system/processes")
+async def get_top_processes() -> Dict[str, Any]:
+    """Return live CPU/RAM summary and top resource-using apps for cleanup advice."""
+    try:
+        import psutil
+
+        vm = psutil.virtual_memory()
+        cpu_total = psutil.cpu_percent(interval=0.1)
+        procs: List[Dict[str, Any]] = []
+        for p in psutil.process_iter(["pid", "name", "memory_info", "cpu_percent"]):
+            try:
+                info = p.info
+                name = info.get("name") or ""
+                if not name or name.lower() in ("system idle process", "system"):
+                    continue
+                mem_info = info.get("memory_info")
+                mem_mb = round((mem_info.rss / (1024 ** 2)), 1) if mem_info else 0.0
+                if mem_mb < 10:
+                    continue
+                procs.append({
+                    "pid": info.get("pid"),
+                    "name": name,
+                    "memory_mb": mem_mb,
+                    "cpu_percent": round(float(info.get("cpu_percent") or 0.0), 1),
+                })
+            except Exception:
+                continue
+
+        # Aggregate by process name so Chrome/Edge/etc. read cleanly
+        grouped: Dict[str, Dict[str, Any]] = {}
+        for item in procs:
+            key = item["name"]
+            if key not in grouped:
+                grouped[key] = {"name": key, "count": 0, "memory_mb": 0.0, "cpu_percent": 0.0}
+            grouped[key]["count"] += 1
+            grouped[key]["memory_mb"] = round(grouped[key]["memory_mb"] + item["memory_mb"], 1)
+            grouped[key]["cpu_percent"] = round(grouped[key]["cpu_percent"] + item["cpu_percent"], 1)
+
+        top = sorted(grouped.values(), key=lambda x: x["memory_mb"], reverse=True)[:12]
+        return {
+            "cpu_percent": round(float(cpu_total), 1),
+            "memory_percent": round(float(vm.percent), 1),
+            "memory_used_gb": round(vm.used / (1024 ** 3), 1),
+            "memory_total_gb": round(vm.total / (1024 ** 3), 1),
+            "top_processes": top,
+        }
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to scan processes: {exc}")
+
+
 __all__ = [
     "include_all_routes",
     "agents_router",

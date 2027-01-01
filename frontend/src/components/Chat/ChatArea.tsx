@@ -50,7 +50,36 @@ export function ChatArea() {
   const lastIntroKeyRef = useRef<string | null>(null);
   const micToggleRef = useRef<(() => void) | null>(null);
   const focusInputRef = useRef<(() => void) | null>(null);
+  const sendPromptRef = useRef<((text: string) => void) | null>(null);
   const navigate = useNavigate();
+
+  const handleCpuScan = useCallback(async () => {
+    let summary = 'Scan my current CPU and memory usage and recommend which apps or background processes are safe to close or clean up.';
+    try {
+      const res = await fetch('/v1/system/processes');
+      if (res.ok) {
+        const data = await res.json();
+        const rows = Array.isArray(data.top_processes)
+          ? data.top_processes
+              .map(
+                (p: { name: string; count: number; memory_mb: number; cpu_percent: number }) =>
+                  `- ${p.name} (x${p.count}): ${p.memory_mb} MB RAM, ${p.cpu_percent}% CPU`,
+              )
+              .join('\n')
+          : '';
+        summary = [
+          'System cleanup scan requested by user.',
+          `Current CPU: ${data.cpu_percent}% | Memory: ${data.memory_percent}% (${data.memory_used_gb} / ${data.memory_total_gb} GB)`,
+          'Top running apps/processes:',
+          rows,
+          'List what is using the most resources and clearly recommend what I can safely close or clean up (and what NOT to touch).',
+        ].join('\n');
+      }
+    } catch {
+      // Fallback to basic prompt if backend is still warming up
+    }
+    sendPromptRef.current?.(summary);
+  }, []);
   const listRef = useRef<HTMLDivElement>(null);
   const shouldAutoScroll = useRef(true);
   const wasStreaming = useRef(false);
@@ -313,6 +342,7 @@ export function ChatArea() {
               voiceReady={ttsAvailable}
               chatCount={conversations.length}
               tokensUsed={savings?.total_tokens ?? 0}
+              onCpuClick={() => void handleCpuScan()}
             />
 
             <div className="text-center mt-2 mb-4">
@@ -404,6 +434,7 @@ export function ChatArea() {
           onSpeechStateChange={setSpeechState}
           micToggleRef={micToggleRef}
           focusInputRef={focusInputRef}
+          sendPromptRef={sendPromptRef}
         />
       </div>
       {systemPanelOpen && (

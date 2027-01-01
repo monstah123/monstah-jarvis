@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { RefreshCw } from 'lucide-react';
 
 export type MonstahCoreMode = 'idle' | 'listening' | 'thinking' | 'speaking';
 
@@ -10,6 +11,7 @@ interface MonstahCoreProps {
   voiceReady?: boolean | null;
   chatCount?: number;
   tokensUsed?: number;
+  onCpuClick?: () => void;
   className?: string;
 }
 
@@ -150,17 +152,64 @@ export function MonstahCore({
   voiceReady,
   chatCount = 0,
   tokensUsed = 0,
+  onCpuClick,
   className = '',
 }: MonstahCoreProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const modeRef = useRef<MonstahCoreMode>(mode);
   const [clock, setClock] = useState(() => formatClock(new Date()));
+  const [sysStats, setSysStats] = useState<{
+    cpu_percent: number;
+    memory_percent: number;
+    memory_used_gb: number;
+    memory_total_gb: number;
+  } | null>(null);
+  const [refreshingMem, setRefreshingMem] = useState(false);
 
   useEffect(() => {
     if (variant !== 'hero') return;
     const id = window.setInterval(() => setClock(formatClock(new Date())), 1000);
     return () => window.clearInterval(id);
   }, [variant]);
+
+  useEffect(() => {
+    if (variant !== 'hero') return;
+    let cancelled = false;
+    const fetchStats = () => {
+      fetch('/v1/system/stats')
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          if (!cancelled && data && typeof data.cpu_percent === 'number') {
+            setSysStats(data);
+          }
+        })
+        .catch(() => {});
+    };
+    fetchStats();
+    const id = window.setInterval(fetchStats, 3000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [variant]);
+
+  const handleRefreshMemory = async () => {
+    if (refreshingMem) return;
+    setRefreshingMem(true);
+    try {
+      const res = await fetch('/v1/system/refresh-memory', { method: 'POST' });
+      if (res.ok) {
+        const data = await res.json();
+        if (typeof data.cpu_percent === 'number') {
+          setSysStats(data);
+        }
+      }
+    } catch {
+      // ignore transient error
+    } finally {
+      window.setTimeout(() => setRefreshingMem(false), 350);
+    }
+  };
 
   useEffect(() => {
     modeRef.current = mode;
@@ -596,6 +645,13 @@ export function MonstahCore({
                 : `${connectedCount} Linked`
             }
           />
+          <MeterTelemetryCard
+            label="CPU"
+            status="Click to scan"
+            percent={sysStats?.cpu_percent ?? null}
+            value={sysStats ? `${sysStats.cpu_percent.toFixed(1)}%` : '—'}
+            onClick={onCpuClick}
+          />
         </div>
 
         {/* Center Holographic Sphere + MONSTAH!!! Wordmark */}
@@ -656,6 +712,18 @@ export function MonstahCore({
             status="Local processed"
             value={formatTokens(tokensUsed)}
           />
+          <MeterTelemetryCard
+            label="MEMORY"
+            status={
+              sysStats
+                ? `${sysStats.memory_used_gb.toFixed(1)} / ${sysStats.memory_total_gb.toFixed(0)} GB`
+                : 'RAM usage'
+            }
+            percent={sysStats?.memory_percent ?? null}
+            value={sysStats ? `${sysStats.memory_percent.toFixed(1)}%` : '—'}
+            onRefresh={() => void handleRefreshMemory()}
+            refreshing={refreshingMem}
+          />
         </div>
       </div>
     </div>
@@ -713,6 +781,102 @@ function TelemetryCard({
         style={{ color: 'var(--color-text)' }}
       >
         {value}
+      </div>
+    </div>
+  );
+}
+
+function MeterTelemetryCard({
+  label,
+  status,
+  percent,
+  value,
+  onRefresh,
+  onClick,
+  refreshing = false,
+}: {
+  label: string;
+  status: string;
+  percent: number | null;
+  value: string;
+  onRefresh?: () => void;
+  onClick?: () => void;
+  refreshing?: boolean;
+}) {
+  const pct = percent === null ? 0 : Math.max(0, Math.min(100, percent));
+  const barColor = pct >= 90 ? '#ff2e4c' : pct >= 70 ? '#ffd60a' : '#00ffaa';
+
+  return (
+    <div
+      role={onClick ? 'button' : undefined}
+      tabIndex={onClick ? 0 : undefined}
+      onClick={onClick}
+      onKeyDown={(e) => {
+        if (onClick && (e.key === 'Enter' || e.key === ' ')) {
+          e.preventDefault();
+          onClick();
+        }
+      }}
+      title={onClick ? 'Click to scan running apps & get cleanup recommendations' : undefined}
+      className={`px-3 py-2 rounded-lg backdrop-blur-md transition-all ${onClick ? 'cursor-pointer hover:scale-[1.02] active:scale-[0.98]' : ''}`}
+      style={{
+        background: 'rgba(5, 15, 12, 0.58)',
+        border: `1px solid ${pct >= 70 ? `${barColor}55` : 'rgba(0, 255, 170, 0.16)'}`,
+        boxShadow: 'inset 0 1px 0 rgba(0, 255, 170, 0.08)',
+      }}
+    >
+      <div className="flex items-center justify-between gap-2">
+        <span
+          className="text-[10px] font-bold tracking-[0.14em] uppercase"
+          style={{ fontFamily: 'var(--font-hud)', color: barColor }}
+        >
+          {label}
+        </span>
+        {onRefresh ? (
+          <button
+            type="button"
+            onClick={onRefresh}
+            disabled={refreshing}
+            title="Refresh & free unused memory"
+            className="p-0.5 rounded cursor-pointer transition-colors disabled:opacity-60"
+            style={{ color: barColor }}
+          >
+            <RefreshCw size={11} className={refreshing ? 'animate-spin' : ''} />
+          </button>
+        ) : (
+          <span
+            className="w-1.5 h-1.5 rounded-full"
+            style={{
+              background: barColor,
+              boxShadow: `0 0 8px ${barColor}`,
+              opacity: 0.85,
+            }}
+          />
+        )}
+      </div>
+      <div className="flex items-center justify-between gap-2">
+        <span
+          className="text-[9px] uppercase tracking-[0.12em] truncate"
+          style={{ color: 'var(--color-text-tertiary)' }}
+        >
+          {status}
+        </span>
+        <span className="text-xs font-semibold shrink-0" style={{ color: 'var(--color-text)' }}>
+          {value}
+        </span>
+      </div>
+      <div
+        className="w-full h-1 rounded-full overflow-hidden mt-1.5"
+        style={{ background: 'rgba(0, 255, 170, 0.12)' }}
+      >
+        <div
+          className="h-full rounded-full transition-all duration-500"
+          style={{
+            width: `${pct}%`,
+            background: barColor,
+            boxShadow: `0 0 8px ${barColor}`,
+          }}
+        />
       </div>
     </div>
   );

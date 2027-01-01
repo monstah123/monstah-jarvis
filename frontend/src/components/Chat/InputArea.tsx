@@ -84,9 +84,10 @@ interface InputAreaProps {
   onSpeechStateChange?: (state: SpeechState) => void;
   micToggleRef?: React.MutableRefObject<(() => void) | null>;
   focusInputRef?: React.MutableRefObject<(() => void) | null>;
+  sendPromptRef?: React.MutableRefObject<((text: string) => void) | null>;
 }
 
-export function InputArea({ onSpeechStateChange, micToggleRef, focusInputRef }: InputAreaProps = {}) {
+export function InputArea({ onSpeechStateChange, micToggleRef, focusInputRef, sendPromptRef }: InputAreaProps = {}) {
   const [input, setInput] = useState('');
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -592,6 +593,16 @@ export function InputArea({ onSpeechStateChange, micToggleRef, focusInputRef }: 
       focusInputRef.current = null;
     };
   }, [focusInputRef]);
+
+  useEffect(() => {
+    if (!sendPromptRef) return;
+    sendPromptRef.current = (text: string) => {
+      void sendMessage(text);
+    };
+    return () => {
+      sendPromptRef.current = null;
+    };
+  }, [sendPromptRef, sendMessage]);
 
   return (
     <div className="px-4 pb-4 pt-2" style={{ maxWidth: 'var(--chat-max-width)', margin: '0 auto', width: '100%' }}>
