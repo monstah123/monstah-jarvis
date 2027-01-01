@@ -9,7 +9,6 @@ import {
   PanelLeftClose,
   PanelLeft,
   Cpu,
-  Rocket,
   Bot,
   Sun,
   Moon,
@@ -17,6 +16,7 @@ import {
   Loader2,
   ScrollText,
   Database,
+  HelpCircle,
 } from 'lucide-react';
 import { ConversationList } from './ConversationList';
 import { useAppStore } from '../../lib/store';
@@ -58,8 +58,8 @@ export function Sidebar() {
     { path: '/data-sources', icon: Database, label: 'Data Sources' },
     { path: '/agents', icon: Bot, label: 'Agents' },
     { path: '/logs', icon: ScrollText, label: 'Logs' },
+    { path: '/help', icon: HelpCircle, label: 'Help' },
     { path: '/settings', icon: Settings, label: 'Settings' },
-    { path: '/get-started', icon: Rocket, label: 'Get Started' },
   ];
 
   return (

@@ -150,7 +150,9 @@ COMMON_APPS = {
     "news": "bingnews:",
     "store": "ms-windows-store:",
     "edge": "msedge.exe",
+    "microsoft_edge": "msedge.exe",
     "chrome": "chrome.exe",
+    "google_chrome": "chrome.exe",
     "firefox": "firefox.exe",
     "brave": "brave.exe",
     "vscode": "code.exe",
@@ -215,6 +217,16 @@ COMMON_APPS = {
     "slack": "https://slack.com",
     "teams_web": "https://teams.microsoft.com",
     "zoom_web": "https://zoom.us",
+    # Custom brand sites
+    "bigpetetraining": "https://bigpetetraining.com",
+    "big_pete_training": "https://bigpetetraining.com",
+    "bigpetetraining_chrome": {"exe": "chrome.exe", "args": "https://bigpetetraining.com"},
+    "big_pete_training_chrome": {"exe": "chrome.exe", "args": "https://bigpetetraining.com"},
+    "monstahgymwear": "https://monstahgymwear.com",
+    "monstah_gym_wear": "https://monstahgymwear.com",
+    "monstah_gymwear": "https://monstahgymwear.com",
+    "monstahgymwear_chrome": {"exe": "chrome.exe", "args": "https://monstahgymwear.com"},
+    "monstah_gym_wear_chrome": {"exe": "chrome.exe", "args": "https://monstahgymwear.com"},
     # Additional apps
     "antigravity_ide": "Antigravity IDE.exe",
     "antigravity": "Antigravity IDE.exe",
@@ -384,6 +396,11 @@ def _focus_first_match(process_name: str) -> bool:
             length = user32.GetWindowTextLengthW(hwnd)
             if length == 0:
                 return True
+            # Never hijack the standalone MONSTAH!!! app window when focusing Chrome/Edge
+            title_buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, title_buf, length + 1)
+            if title_buf.value.strip().upper().startswith("MONSTAH!!!"):
+                return True
             pid = wintypes.DWORD()
             user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
             if pid.value == 0:
@@ -473,6 +490,11 @@ def _bring_window_to_front(process_name: str) -> bool:
             # Get window title
             length = user32.GetWindowTextLengthW(hwnd)
             if length == 0:
+                return True
+            # Never hijack the standalone MONSTAH!!! app window when focusing Chrome/Edge
+            title_buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, title_buf, length + 1)
+            if title_buf.value.strip().upper().startswith("MONSTAH!!!"):
                 return True
             pid = wintypes.DWORD()
             user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
@@ -700,6 +722,15 @@ def _resolve_app_target(app_name: str) -> tuple[str, str]:
     normalized = app_name.replace(" ", "_")
 
     # 0. Known special layouts (Roblox ships via MSIX/XboxGames or versioned dirs)
+    # 0a. Split "browser https://url" (e.g. "chrome https://instagram.com") so
+    #     the exe and URL are never treated as a single filename.
+    url_match = re.match(r"^(?P<exe>.+?)\s+(?P<url>https?://\S+)$", app_name, re.IGNORECASE)
+    if url_match:
+        exe_part = url_match.group("exe").strip()
+        url_part = url_match.group("url").strip()
+        resolved_exe, _ = _resolve_app_target(exe_part)
+        return resolved_exe, url_part
+
     if normalized in ("roblox", "roblox_player", "robloxplayer"):
         exe = _find_roblox_exe(studio=False)
         if exe:
@@ -820,7 +851,13 @@ def _launch_app(app_name: str) -> bool:
         safe = what.replace("'", "''")
         safe_args = launch_args.replace("'", "''")
         arg_part = f" -ArgumentList '{safe_args}'" if safe_args else ""
-        ps_cmd = f"Start-Process '{safe}'{arg_part} -WindowStyle Normal"
+        # Always set WorkingDirectory to the executable's own folder when launching
+        # by absolute path — required by apps like OBS Studio ("Failed to find locale").
+        wd_part = ""
+        if os.path.isabs(what) and os.path.isfile(what):
+            safe_wd = os.path.dirname(what).replace("'", "''")
+            wd_part = f" -WorkingDirectory '{safe_wd}'"
+        ps_cmd = f"Start-Process '{safe}'{arg_part}{wd_part} -WindowStyle Normal"
         try:
             result = subprocess.run(
                 ["powershell", "-NoProfile", "-Command", ps_cmd],
@@ -936,6 +973,11 @@ def _bring_window_to_front_by_title(title_substring: str) -> bool:
             length = user32.GetWindowTextLengthW(hwnd)
             if length == 0:
                 return True
+            # Never hijack the standalone MONSTAH!!! app window when focusing Chrome/Edge
+            title_buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, title_buf, length + 1)
+            if title_buf.value.strip().upper().startswith("MONSTAH!!!"):
+                return True
             buf = ctypes.create_unicode_buffer(length + 1)
             user32.GetWindowTextW(hwnd, buf, length + 1)
             if target in buf.value.lower():
@@ -972,9 +1014,160 @@ def _run_command(command: str) -> tuple[bool, str]:
         return False, f"Error: {exc}"
 
 
+def _close_folder(target: str) -> tuple[bool, int]:
+    """Close open Windows Explorer window(s) matching a folder name or path.
+
+    Uses Shell.Application COM so only the specific folder window is closed —
+    never kills explorer.exe or the taskbar.
+    """
+    if sys.platform != "win32":
+        return False, 0
+
+    raw = target.strip().lower()
+    if raw.endswith(" folder"):
+        raw = raw[:-7].strip()
+
+    alias_map = {
+        "download": "downloads",
+        "document": "documents",
+        "picture": "pictures",
+        "video": "videos",
+        "music": "music",
+        "desktop": "desktop",
+    }
+    normalized = alias_map.get(raw, raw)
+    resolved = _resolve_shell_folder(normalized) or os.path.expandvars(os.path.expanduser(target.strip()))
+    match_name = os.path.basename(resolved.rstrip("\\/")) or normalized
+
+    safe_path = resolved.replace("'", "''")
+    safe_name = match_name.replace("'", "''")
+
+    ps_script = f"""
+$targetPath = '{safe_path}'.TrimEnd('\\', '/').ToLowerInvariant()
+$targetName = '{safe_name}'.ToLowerInvariant()
+$shell = New-Object -ComObject Shell.Application
+$closed = 0
+foreach ($w in @($shell.Windows())) {{
+    try {{
+        $fullName = [string]$w.FullName
+        if ($fullName -notmatch 'explorer\\.exe$') {{ continue }}
+        $winPath = ''
+        $locName = [string]$w.LocationName
+        try {{
+            if ($w.Document -and $w.Document.Folder -and $w.Document.Folder.Self) {{
+                $winPath = [string]$w.Document.Folder.Self.Path
+            }}
+        }} catch {{}}
+        $normWin = $winPath.TrimEnd('\\', '/').ToLowerInvariant()
+        $normLoc = $locName.Trim().ToLowerInvariant()
+        $isMatch = $false
+        if ($targetPath -and $normWin -eq $targetPath) {{ $isMatch = $true }}
+        elseif ($targetName -and $normLoc -eq $targetName) {{ $isMatch = $true }}
+        elseif ($targetName -and $normWin.EndsWith('\\' + $targetName)) {{ $isMatch = $true }}
+        if ($isMatch) {{
+            $w.Quit()
+            $closed++
+        }}
+    }} catch {{}}
+}}
+Write-Output $closed
+"""
+    try:
+        result = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps_script],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if result.returncode == 0:
+            lines = [ln.strip() for ln in result.stdout.splitlines() if ln.strip().isdigit()]
+            count = int(lines[-1]) if lines else 0
+            return count > 0, count
+    except Exception:
+        pass
+    return False, 0
+
+
+def _close_app(app_name: str) -> tuple[bool, str]:
+    """Close a running Windows application by name or executable.
+
+    Resolves aliases (e.g. 'google chrome' -> 'chrome.exe') and protects
+    critical Windows system processes from ever being terminated.
+    """
+    if sys.platform != "win32":
+        return False, "Unsupported platform"
+
+    raw = app_name.strip().lower()
+    if raw.endswith(" app"):
+        raw = raw[:-4].strip()
+
+    target, _ = _resolve_app_target(raw)
+    exe = os.path.basename(target).lower()
+    if not exe.endswith(".exe"):
+        # Check direct alias fallback
+        norm = raw.replace(" ", "_")
+        mapped = COMMON_APPS.get(norm)
+        if isinstance(mapped, str) and mapped.lower().endswith(".exe"):
+            exe = mapped.lower()
+        elif not exe.endswith(":"):
+            exe = f"{norm}.exe"
+
+    # Never kill critical Windows shell / system processes
+    protected = {
+        "explorer.exe", "winlogon.exe", "csrss.exe", "lsass.exe",
+        "services.exe", "svchost.exe", "smss.exe", "wininit.exe", "dwm.exe",
+    }
+    if exe in protected:
+        return False, f"Refusing to close protected system process '{exe}'."
+
+    try:
+        # Protect the standalone MONSTAH!!! app window when closing Chrome/Edge
+        if exe in ("chrome.exe", "msedge.exe"):
+            ps_cmd = (
+                f"$procs = Get-CimInstance Win32_Process -Filter \"Name = '{exe}'\" "
+                f"| Where-Object {{ -not ($_.CommandLine -and $_.CommandLine -like '*scripts\\launcher\\app-profile*') }}; "
+                f"$killed = 0; "
+                f"foreach ($p in $procs) {{ "
+                f"  try {{ Stop-Process -Id $p.ProcessId -Force -ErrorAction Stop; $killed++ }} catch {{}} "
+                f"}}; "
+                f"Write-Output $killed"
+            )
+            res = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", ps_cmd],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip().isdigit()]
+            count = int(lines[-1]) if lines else 0
+            if count > 0:
+                return True, f"Closed {exe} (kept MONSTAH!!! app running)."
+            return False, f"No separate {exe} window is currently running."
+
+        # Try graceful close first, then force remaining hung processes
+        res = subprocess.run(
+            ["taskkill", "/IM", exe, "/T"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if res.returncode != 0:
+            res = subprocess.run(
+                ["taskkill", "/F", "/IM", exe, "/T"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+        if res.returncode == 0:
+            return True, f"Closed {exe}."
+        return False, f"'{exe}' is not currently running."
+    except Exception as exc:
+        return False, f"Failed to close '{exe}': {exc}"
+
+
 @ToolRegistry.register("pc_commands")
 class PCCommandsTool(BaseTool):
-    """Open folders, launch apps, and run commands on Windows PC."""
+    """Open or close folders and apps, and run commands on Windows PC."""
 
     tool_id = "pc_commands"
 
@@ -983,8 +1176,9 @@ class PCCommandsTool(BaseTool):
         return ToolSpec(
             name="pc_commands",
             description=(
-                "Control your Windows PC: open folders (Documents, Downloads, Desktop, etc.), "
-                "launch applications (Notepad, Calculator, VS Code, browser, etc.), "
+                "Control your Windows PC: open OR close specific folders "
+                "(Documents, Downloads, Desktop, Pictures, Music, Videos, or any path), "
+                "launch OR close applications (Google Chrome, Notepad, Calculator, VS Code, etc.), "
                 "open any file/folder path, or run shell commands."
             ),
             parameters={
@@ -992,7 +1186,7 @@ class PCCommandsTool(BaseTool):
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["open_folder", "launch_app", "open_path", "run_command", "list_folders", "list_apps"],
+                        "enum": ["open_folder", "close_folder", "launch_app", "close_app", "open_path", "run_command", "list_folders", "list_apps"],
                         "description": "Action to perform",
                     },
                     "target": {
@@ -1049,6 +1243,26 @@ class PCCommandsTool(BaseTool):
                 success=False,
             )
 
+        if action == "close_folder":
+            if not target:
+                return ToolResult(
+                    tool_name="pc_commands",
+                    content="No folder specified to close.",
+                    success=False,
+                )
+            ok, count = _close_folder(target)
+            if ok:
+                return ToolResult(
+                    tool_name="pc_commands",
+                    content=f"Closed {count} '{target}' Explorer window(s).",
+                    success=True,
+                )
+            return ToolResult(
+                tool_name="pc_commands",
+                content=f"No open Explorer window found matching '{target}'.",
+                success=False,
+            )
+
         if action == "launch_app":
             if not target:
                 return ToolResult(
@@ -1067,6 +1281,16 @@ class PCCommandsTool(BaseTool):
                 content=f"Failed to launch {target}. Try the full executable name or path.",
                 success=False,
             )
+
+        if action == "close_app":
+            if not target:
+                return ToolResult(
+                    tool_name="pc_commands",
+                    content="No app specified to close.",
+                    success=False,
+                )
+            ok, msg = _close_app(target)
+            return ToolResult(tool_name="pc_commands", content=msg, success=ok)
 
         if action == "open_path":
             if not target:

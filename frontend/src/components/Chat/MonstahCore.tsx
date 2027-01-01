@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 export type MonstahCoreMode = 'idle' | 'listening' | 'thinking' | 'speaking';
 
@@ -8,6 +8,8 @@ interface MonstahCoreProps {
   modelName?: string | null;
   connectedCount?: number | null;
   voiceReady?: boolean | null;
+  chatCount?: number;
+  tokensUsed?: number;
   className?: string;
 }
 
@@ -146,10 +148,19 @@ export function MonstahCore({
   modelName,
   connectedCount,
   voiceReady,
+  chatCount = 0,
+  tokensUsed = 0,
   className = '',
 }: MonstahCoreProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const modeRef = useRef<MonstahCoreMode>(mode);
+  const [clock, setClock] = useState(() => formatClock(new Date()));
+
+  useEffect(() => {
+    if (variant !== 'hero') return;
+    const id = window.setInterval(() => setClock(formatClock(new Date())), 1000);
+    return () => window.clearInterval(id);
+  }, [variant]);
 
   useEffect(() => {
     modeRef.current = mode;
@@ -627,23 +638,23 @@ export function MonstahCore({
           </div>
         </div>
 
-        {/* Right Telemetry Panel (mirrors left for balanced Iron Man symmetry) */}
+        {/* Right Telemetry Panel (real live stats) */}
         <div className="hidden lg:flex flex-col gap-2.5 w-48 shrink-0">
           <TelemetryCard
-            label="CORE MODE"
-            status="Live state"
-            value={cfg.label}
+            label="LOCAL TIME"
+            status="System clock"
+            value={clock}
             highlight={mode !== 'idle'}
           />
           <TelemetryCard
-            label="PRIVACY"
-            status="Execution"
-            value="Local-First"
+            label="SAVED CHATS"
+            status="Memory bank"
+            value={`${chatCount} Stored`}
           />
           <TelemetryCard
-            label="INTERFACE"
-            status="Theme"
-            value="Neon MK-X"
+            label="TOKENS"
+            status="Local processed"
+            value={formatTokens(tokensUsed)}
           />
         </div>
       </div>
@@ -711,4 +722,15 @@ function truncateModel(name: string): string {
   const parts = name.split('/');
   const last = parts[parts.length - 1] || name;
   return last.length > 18 ? `${last.slice(0, 17)}…` : last;
+}
+
+function formatClock(d: Date): string {
+  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+}
+
+function formatTokens(n: number): string {
+  if (!n || n <= 0) return '0';
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
+  return String(n);
 }

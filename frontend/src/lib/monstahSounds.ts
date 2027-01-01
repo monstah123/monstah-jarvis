@@ -10,6 +10,153 @@ export const MONSTAH_WELCOME_TEXT =
 
 let sharedCtx: AudioContext | null = null;
 let welcomePlayed = false;
+let ambientStopFn: (() => void) | null = null;
+let ambientMode: 'none' | 'listening' | 'thinking' = 'none';
+
+export function stopAmbientLoop(): void {
+  if (ambientStopFn) {
+    try {
+      ambientStopFn();
+    } catch {
+      // ignore teardown errors
+    }
+    ambientStopFn = null;
+  }
+  ambientMode = 'none';
+}
+
+/**
+ * Soft, continuous looping sonar/listening bed while the mic is active.
+ */
+export function startListeningLoop(): void {
+  if (!isHudSoundEnabled()) {
+    stopAmbientLoop();
+    return;
+  }
+  if (ambientMode === 'listening') return;
+  stopAmbientLoop();
+
+  const ctx = getAudioContext();
+  if (!ctx || ctx.state !== 'running') return;
+
+  const master = ctx.createGain();
+  master.gain.setValueAtTime(0.0001, ctx.currentTime);
+  master.gain.exponentialRampToValueAtTime(0.045, ctx.currentTime + 0.18);
+  master.connect(ctx.destination);
+
+  // Warm soft listening carrier hum
+  const hum = ctx.createOscillator();
+  hum.type = 'sine';
+  hum.frequency.setValueAtTime(220, ctx.currentTime);
+
+  // Gentle breathing LFO modulation on the hum
+  const lfo = ctx.createOscillator();
+  const lfoGain = ctx.createGain();
+  lfo.type = 'sine';
+  lfo.frequency.setValueAtTime(1.6, ctx.currentTime);
+  lfoGain.gain.setValueAtTime(0.018, ctx.currentTime);
+  lfo.connect(lfoGain).connect(master.gain);
+
+  hum.connect(master);
+  hum.start();
+  lfo.start();
+
+  // Soft periodic sonar blip every 1.15s
+  const pingInterval = window.setInterval(() => {
+    if (ctx.state !== 'running' || !isHudSoundEnabled()) return;
+    const t = ctx.currentTime;
+    const ping = ctx.createOscillator();
+    const pg = ctx.createGain();
+    ping.type = 'triangle';
+    ping.frequency.setValueAtTime(880, t);
+    ping.frequency.exponentialRampToValueAtTime(1175, t + 0.18);
+    pg.gain.setValueAtTime(0.0001, t);
+    pg.gain.exponentialRampToValueAtTime(0.028, t + 0.025);
+    pg.gain.exponentialRampToValueAtTime(0.0001, t + 0.42);
+    ping.connect(pg).connect(ctx.destination);
+    ping.start(t);
+    ping.stop(t + 0.45);
+  }, 1150);
+
+  ambientMode = 'listening';
+  ambientStopFn = () => {
+    window.clearInterval(pingInterval);
+    try {
+      const t = ctx.currentTime;
+      master.gain.cancelScheduledValues(t);
+      master.gain.setValueAtTime(Math.max(0.0001, master.gain.value), t);
+      master.gain.exponentialRampToValueAtTime(0.0001, t + 0.14);
+      window.setTimeout(() => {
+        try { hum.stop(); lfo.stop(); master.disconnect(); } catch {}
+      }, 170);
+    } catch {}
+  };
+}
+
+/**
+ * Soft, continuous neural-processing telemetry bed while MONSTAH!!! is thinking.
+ */
+export function startThinkingLoop(): void {
+  if (!isHudSoundEnabled()) {
+    stopAmbientLoop();
+    return;
+  }
+  if (ambientMode === 'thinking') return;
+  stopAmbientLoop();
+
+  const ctx = getAudioContext();
+  if (!ctx || ctx.state !== 'running') return;
+
+  const master = ctx.createGain();
+  master.gain.setValueAtTime(0.0001, ctx.currentTime);
+  master.gain.exponentialRampToValueAtTime(0.028, ctx.currentTime + 0.22);
+  master.connect(ctx.destination);
+
+  // Subtle filtered low cybernetic hum
+  const drone = ctx.createOscillator();
+  const filter = ctx.createBiquadFilter();
+  drone.type = 'sawtooth';
+  drone.frequency.setValueAtTime(98, ctx.currentTime);
+  filter.type = 'lowpass';
+  filter.frequency.setValueAtTime(340, ctx.currentTime);
+  filter.Q.setValueAtTime(2.5, ctx.currentTime);
+  drone.connect(filter).connect(master);
+  drone.start();
+
+  // Soft looping neural pulse notes (gentle, non-fatiguing)
+  const scale = [392, 493.88, 587.33, 523.25, 440, 587.33];
+  let step = 0;
+  const pulseInterval = window.setInterval(() => {
+    if (ctx.state !== 'running' || !isHudSoundEnabled()) return;
+    const t = ctx.currentTime;
+    const freq = scale[step % scale.length];
+    step += 1;
+    const osc = ctx.createOscillator();
+    const g = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(freq, t);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(0.02, t + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.26);
+    osc.connect(g).connect(ctx.destination);
+    osc.start(t);
+    osc.stop(t + 0.29);
+  }, 280);
+
+  ambientMode = 'thinking';
+  ambientStopFn = () => {
+    window.clearInterval(pulseInterval);
+    try {
+      const t = ctx.currentTime;
+      master.gain.cancelScheduledValues(t);
+      master.gain.setValueAtTime(Math.max(0.0001, master.gain.value), t);
+      master.gain.exponentialRampToValueAtTime(0.0001, t + 0.16);
+      window.setTimeout(() => {
+        try { drone.stop(); master.disconnect(); } catch {}
+      }, 190);
+    } catch {}
+  };
+}
 
 function getAudioContext(): AudioContext | null {
   if (typeof window === 'undefined') return null;
@@ -179,8 +326,10 @@ export function playSpeakingSound(): void {
 export async function playWelcomeSequence(
   speakWithBackend: (id: string, text: string) => Promise<void>,
   backendAvailable: boolean | null,
+  force = false,
 ): Promise<void> {
-  if (welcomePlayed || !isHudSoundEnabled()) return;
+  if (!isHudSoundEnabled()) return;
+  if (!force && welcomePlayed) return;
   welcomePlayed = true;
 
   playStandbySound();
@@ -190,7 +339,8 @@ export async function playWelcomeSequence(
 
   try {
     if (backendAvailable === true) {
-      await speakWithBackend('monstah-welcome', MONSTAH_WELCOME_TEXT);
+      const id = force ? `monstah-welcome-${Date.now()}` : 'monstah-welcome';
+      await speakWithBackend(id, MONSTAH_WELCOME_TEXT);
       return;
     }
   } catch {

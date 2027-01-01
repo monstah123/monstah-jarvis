@@ -44,13 +44,21 @@ foreach ($port in $Ports) {
     } catch {}
 }
 
-# 3. Also close any leftover standalone app-profile window
+# 3. Also close any leftover standalone app-profile window, backend, or frontend
 try {
-    $appProcs = Get-CimInstance Win32_Process | Where-Object {
-        $_.CommandLine -and $_.CommandLine -like '*scripts\launcher\app-profile*'
+    $allProcs = Get-CimInstance Win32_Process | Where-Object {
+        $_.CommandLine -and (
+            $_.CommandLine -like '*scripts\launcher\app-profile*' -or
+            $_.CommandLine -like '*openjarvis.cli serve*' -or
+            $_.CommandLine -like '*openjarvis*serve*' -or
+            $_.CommandLine -like '*--port 5174*'
+        )
     }
-    foreach ($p in $appProcs) {
-        Stop-ProcessTree -ProcessId ([int]$p.ProcessId)
+    foreach ($p in $allProcs) {
+        try {
+            Stop-Process -Id ([int]$p.ProcessId) -Force -ErrorAction SilentlyContinue
+            $script:killedAny = $true
+        } catch {}
     }
 } catch {}
 

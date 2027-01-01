@@ -82,9 +82,11 @@ function useResearchCorpusSync(enabled: boolean): {
 
 interface InputAreaProps {
   onSpeechStateChange?: (state: SpeechState) => void;
+  micToggleRef?: React.MutableRefObject<(() => void) | null>;
+  focusInputRef?: React.MutableRefObject<(() => void) | null>;
 }
 
-export function InputArea({ onSpeechStateChange }: InputAreaProps = {}) {
+export function InputArea({ onSpeechStateChange, micToggleRef, focusInputRef }: InputAreaProps = {}) {
   const [input, setInput] = useState('');
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -570,6 +572,26 @@ export function InputArea({ onSpeechStateChange }: InputAreaProps = {}) {
       await startRecording();
     }
   }, [speechState, startRecording, stopAndSend]);
+
+  useEffect(() => {
+    if (!micToggleRef) return;
+    micToggleRef.current = () => {
+      if (!micDisabled) void handleMicClick();
+    };
+    return () => {
+      micToggleRef.current = null;
+    };
+  }, [micToggleRef, micDisabled, handleMicClick]);
+
+  useEffect(() => {
+    if (!focusInputRef) return;
+    focusInputRef.current = () => {
+      textareaRef.current?.focus();
+    };
+    return () => {
+      focusInputRef.current = null;
+    };
+  }, [focusInputRef]);
 
   return (
     <div className="px-4 pb-4 pt-2" style={{ maxWidth: 'var(--chat-max-width)', margin: '0 auto', width: '100%' }}>

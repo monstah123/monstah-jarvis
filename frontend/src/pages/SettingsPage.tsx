@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+﻿import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   Palette,
   Globe,
@@ -38,6 +38,18 @@ import {
   type MemoryStats,
 } from '../lib/api';
 import { useSpeech } from '../hooks/useSpeech';
+import { BehaviorPromptEditor } from '../components/BehaviorPromptEditor';
+import { useTtsStore } from '../lib/tts';
+import {
+  MONSTAH_WELCOME_TEXT,
+  playStandbySound,
+  playListeningSound,
+  playThinkingSound,
+  playSpeakingSound,
+  startListeningLoop,
+  startThinkingLoop,
+  stopAmbientLoop,
+} from '../lib/monstahSounds';
 import { isAutoUpdateDisabled, setAutoUpdateDisabled } from '../components/Desktop/UpdateChecker';
 
 const CLOUD_KEY_STATUS_CHANGED = 'openjarvis-cloud-key-status-changed';
@@ -237,7 +249,7 @@ export function MemoryStatusRow({
       ? 'Checking memory backend...'
       : stats?.backend === 'none'
         ? 'Memory is not configured'
-        : `${stats?.backend} backend — ${stats?.entries} entries`;
+        : `${stats?.backend} backend â€” ${stats?.entries} entries`;
   const label = status.kind === 'loading'
     ? 'Checking...'
     : stats?.backend === 'none'
@@ -410,7 +422,7 @@ export function SettingsPage() {
       } else {
         await setInferenceSource({ kind: 'ollama' });
       }
-      setSrcMsg('Saved — restart the app to apply.');
+      setSrcMsg('Saved â€” restart the app to apply.');
     } catch (e: any) {
       setSrcMsg(e?.message ?? 'Failed to save.');
     }
@@ -529,7 +541,7 @@ export function SettingsPage() {
             )}
           </div>
           <p className="text-sm mt-2 max-w-2xl" style={{ color: 'var(--color-text-secondary)' }}>
-            App preferences — appearance, model defaults, keyboard shortcuts, and data management.
+            App preferences â€” appearance, model defaults, keyboard shortcuts, and data management.
           </p>
         </header>
 
@@ -1064,14 +1076,96 @@ export function SettingsPage() {
                 )}
               </div>
             </SettingRow>
+            <SettingRow label="Test Voice & FX" description="Preview MONSTAH!!! robotic sound cues and welcome greeting">
+              <div className="flex flex-wrap items-center gap-1.5 justify-end">
+                <button
+                  type="button"
+                  onClick={() => playStandbySound()}
+                  className="px-2.5 py-1 rounded-lg text-[11px] font-medium cursor-pointer"
+                  style={{ background: 'rgba(0, 255, 170, 0.1)', border: '1px solid rgba(0, 255, 170, 0.35)', color: '#00ffaa' }}
+                >
+                  Boot
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    playListeningSound();
+                    startListeningLoop();
+                    window.setTimeout(() => stopAmbientLoop(), 4000);
+                  }}
+                  className="px-2.5 py-1 rounded-lg text-[11px] font-medium cursor-pointer"
+                  style={{ background: 'rgba(255, 214, 10, 0.1)', border: '1px solid rgba(255, 214, 10, 0.4)', color: '#ffd60a' }}
+                  title="Plays listening ping + 4s ambient loop"
+                >
+                  Listening
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    playThinkingSound();
+                    startThinkingLoop();
+                    window.setTimeout(() => stopAmbientLoop(), 4000);
+                  }}
+                  className="px-2.5 py-1 rounded-lg text-[11px] font-medium cursor-pointer"
+                  style={{ background: 'rgba(0, 255, 170, 0.1)', border: '1px solid rgba(0, 255, 170, 0.35)', color: '#00ffaa' }}
+                  title="Plays thinking chirp + 4s ambient loop"
+                >
+                  Thinking
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    stopAmbientLoop();
+                    playSpeakingSound();
+                  }}
+                  className="px-2.5 py-1 rounded-lg text-[11px] font-medium cursor-pointer"
+                  style={{ background: 'rgba(255, 46, 76, 0.12)', border: '1px solid rgba(255, 46, 76, 0.4)', color: '#ff2e4c' }}
+                >
+                  Speaking
+                </button>
+                <button
+                  type="button"
+                  onClick={() => stopAmbientLoop()}
+                  className="px-2 py-1 rounded-lg text-[11px] font-medium cursor-pointer"
+                  style={{ background: 'var(--color-bg-secondary)', border: '1px solid var(--color-border)', color: 'var(--color-text-secondary)' }}
+                  title="Stop ambient loop"
+                >
+                  Stop
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const tts = useTtsStore.getState();
+                    void tts.ensureHealth().then(() => {
+                      const latest = useTtsStore.getState();
+                      if (latest.available === true) {
+                        void latest.speak('monstah-welcome-test', MONSTAH_WELCOME_TEXT);
+                      } else if ('speechSynthesis' in window) {
+                        window.speechSynthesis.cancel();
+                        window.speechSynthesis.speak(new SpeechSynthesisUtterance(MONSTAH_WELCOME_TEXT));
+                      }
+                    });
+                  }}
+                  className="px-2.5 py-1 rounded-lg text-[11px] font-semibold cursor-pointer"
+                  style={{ background: 'var(--color-accent)', color: 'var(--color-on-accent)' }}
+                >
+                  Test Greeting
+                </button>
+              </div>
+            </SettingRow>
             {speechStatus !== 'checking' && !(speechStatus === 'ready' && speechBackendAvailable) && (
               <div className="text-xs mt-2 px-1" style={{ color: 'var(--color-text-tertiary)' }}>
                 {speechStatus === 'error'
-                  ? 'The speech backend did not answer. It may still be starting — retry in a moment.'
+                  ? 'The speech backend did not answer. It may still be starting â€” retry in a moment.'
                   : 'Set up a speech backend to use voice input.'}
                 See the <a href="https://open-jarvis.github.io/OpenJarvis/user-guide/tools/" target="_blank" rel="noopener noreferrer" style={{ color: 'var(--color-accent)' }}>documentation</a> for details.
               </div>
             )}
+          </Section>
+
+          {/* Behavior Prompt & Rules */}
+          <Section title="AI Behavior & Personality">
+            <BehaviorPromptEditor />
           </Section>
 
           {/* Data */}
@@ -1141,7 +1235,7 @@ export function SettingsPage() {
               >
                 <RefreshCw size={12} className={updateCheckState === 'checking' ? 'animate-spin' : ''} />
                 {updateCheckState === 'checking' && 'Checking...'}
-                {updateCheckState === 'available' && 'Update available — see banner above'}
+                {updateCheckState === 'available' && 'Update available â€” see banner above'}
                 {updateCheckState === 'latest' && 'Already up to date'}
                 {updateCheckState === 'idle' && 'Check now'}
               </button>
@@ -1151,30 +1245,12 @@ export function SettingsPage() {
           {/* About */}
           <Section title="About">
             <div className="text-sm" style={{ color: 'var(--color-text-secondary)' }}>
-              <p className="mb-2">
-                <span className="font-semibold" style={{ color: 'var(--color-text)' }}>OpenJarvis</span> — Programming abstractions for on-device AI.
+              <p className="mb-1.5">
+                <span className="font-semibold" style={{ color: 'var(--color-accent)' }}>MONSTAH!!!</span> — Machine Operating Network System &amp; Task AI Host.
               </p>
               <p className="text-xs" style={{ color: 'var(--color-text-tertiary)' }}>
-                Part of Intelligence Per Watt, a research initiative at Stanford SAIL.
+                Your personal voice-powered AI assistant built to chat, answer questions, launch and close apps &amp; folders, and control your Windows PC fast.
               </p>
-              <div className="flex gap-3 mt-3 text-xs">
-                <a
-                  href="https://openjarvis.stanford.edu/"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  style={{ color: 'var(--color-accent)' }}
-                >
-                  Project site
-                </a>
-                <a
-                  href="https://open-jarvis.github.io/OpenJarvis/"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  style={{ color: 'var(--color-accent)' }}
-                >
-                  Documentation
-                </a>
-              </div>
             </div>
           </Section>
         </div>

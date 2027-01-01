@@ -17,6 +17,9 @@ import {
   playListeningSound,
   playThinkingSound,
   playSpeakingSound,
+  startListeningLoop,
+  startThinkingLoop,
+  stopAmbientLoop,
   playWelcomeSequence,
   registerAudioUnlock,
 } from '../../lib/monstahSounds';
@@ -34,6 +37,8 @@ export function ChatArea() {
   const messages = useAppStore((s) => s.messages);
   const streamState = useAppStore((s) => s.streamState);
   const selectedModel = useAppStore((s) => s.selectedModel);
+  const conversations = useAppStore((s) => s.conversations);
+  const savings = useAppStore((s) => s.savings);
   const systemPanelOpen = useAppStore((s) => s.systemPanelOpen);
   const toggleSystemPanel = useAppStore((s) => s.toggleSystemPanel);
   const ttsState = useTtsStore((s) => s.state);
@@ -42,6 +47,9 @@ export function ChatArea() {
   const [connectedCount, setConnectedCount] = useState<number | null>(null);
   const [hudSoundsOn, setHudSoundsOn] = useState<boolean>(() => isHudSoundEnabled());
   const prevCoreModeRef = useRef<MonstahCoreMode>('idle');
+  const lastIntroKeyRef = useRef<string | null>(null);
+  const micToggleRef = useRef<(() => void) | null>(null);
+  const focusInputRef = useRef<(() => void) | null>(null);
   const navigate = useNavigate();
   const listRef = useRef<HTMLDivElement>(null);
   const shouldAutoScroll = useRef(true);
@@ -175,27 +183,51 @@ export function ChatArea() {
           ? 'speaking'
           : 'idle';
 
-  // Play robotic boot chime + spoken MONSTAH!!! welcome message once per launch
+  // Play robotic boot chime + spoken MONSTAH!!! introduction on launch AND
+  // every time a new empty chat is opened.
   useEffect(() => {
+    if (!isEmpty) {
+      lastIntroKeyRef.current = null;
+      return;
+    }
+    const key = activeId ?? '__home__';
+    if (lastIntroKeyRef.current === key) return;
+    lastIntroKeyRef.current = key;
+
     const cleanup = registerAudioUnlock(() => {
+      if (!isHudSoundEnabled()) return;
       const tts = useTtsStore.getState();
       void tts.ensureHealth().finally(() => {
         const latest = useTtsStore.getState();
-        void playWelcomeSequence(latest.speak, latest.available);
+        void playWelcomeSequence(latest.speak, latest.available, true);
       });
     });
     return cleanup;
-  }, []);
+  }, [isEmpty, activeId]);
 
-  // Trigger distinct sci-fi sound cues when mode transitions
+  // Trigger distinct sci-fi sound cues + soft continuous loops for active modes
   useEffect(() => {
     const prev = prevCoreModeRef.current;
     prevCoreModeRef.current = coreMode;
-    if (prev === coreMode || !hudSoundsOn) return;
-    if (coreMode === 'listening') playListeningSound();
-    else if (coreMode === 'thinking') playThinkingSound();
-    else if (coreMode === 'speaking') playSpeakingSound();
+    if (!hudSoundsOn) {
+      stopAmbientLoop();
+      return;
+    }
+    if (coreMode === 'listening') {
+      if (prev !== 'listening') playListeningSound();
+      startListeningLoop();
+    } else if (coreMode === 'thinking') {
+      if (prev !== 'thinking') playThinkingSound();
+      startThinkingLoop();
+    } else if (coreMode === 'speaking') {
+      stopAmbientLoop();
+      if (prev !== 'speaking') playSpeakingSound();
+    } else {
+      stopAmbientLoop();
+    }
   }, [coreMode, hudSoundsOn]);
+
+  useEffect(() => () => stopAmbientLoop(), []);
 
   const toggleHudSounds = useCallback(() => {
     setHudSoundsOn((prev) => {
@@ -279,6 +311,8 @@ export function ChatArea() {
               modelName={selectedModel}
               connectedCount={connectedCount}
               voiceReady={ttsAvailable}
+              chatCount={conversations.length}
+              tokensUsed={savings?.total_tokens ?? 0}
             />
 
             <div className="text-center mt-2 mb-4">
@@ -366,9 +400,20 @@ export function ChatArea() {
         )}
       </div>
         <MonstahVoiceBar mode={coreMode} />
-        <InputArea onSpeechStateChange={setSpeechState} />
+        <InputArea
+          onSpeechStateChange={setSpeechState}
+          micToggleRef={micToggleRef}
+          focusInputRef={focusInputRef}
+        />
       </div>
-      {systemPanelOpen && <MonstahStatusRail mode={coreMode} />}
+      {systemPanelOpen && (
+        <MonstahStatusRail
+          mode={coreMode}
+          onListeningClick={() => micToggleRef.current?.()}
+          onThinkingClick={() => focusInputRef.current?.()}
+          onSpeakingClick={() => useTtsStore.getState().stop()}
+        />
+      )}
     </div>
   );
 }

@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react';
 import { Mic, Cpu, Volume2, Radio } from 'lucide-react';
+import { getLiveMicLevel } from '../../lib/audioLevel';
 import type { MonstahCoreMode } from './MonstahCore';
 
 interface MonstahVoiceBarProps {
@@ -76,11 +77,12 @@ export function MonstahVoiceBar({ mode }: MonstahVoiceBarProps) {
 
       const current = modeRef.current;
       const meta = MODE_META[current];
+      const liveMic = current === 'listening' ? getLiveMicLevel() : 0;
       const targetAmp =
         current === 'speaking'
           ? 0.98
           : current === 'listening'
-            ? 0.88
+            ? Math.max(0.28, Math.min(1.0, 0.28 + liveMic * 1.15))
             : current === 'thinking'
               ? 0.56
               : 0.16;

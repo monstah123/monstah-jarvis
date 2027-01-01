@@ -742,6 +742,39 @@ def _handle_cloud_agent(
         )
         messages = _to_messages(req.messages)
 
+    # Inject persistent MONSTAH!!! behavior rules so every chat (including
+    # future new chats) follows the same persona & concise confirmation style.
+    try:
+        from pathlib import Path as _Path
+        import json as _json
+
+        _rules_path = _Path(__file__).resolve().parents[3] / "configs" / "monstah_behavior.json"
+        if _rules_path.is_file():
+            _cfg = _json.loads(_rules_path.read_text(encoding="utf-8"))
+            _persona = str(_cfg.get("persona", "")).strip()
+            _rules = [str(r).strip() for r in (_cfg.get("rules") or []) if str(r).strip()]
+            _block_parts = []
+            if _persona:
+                _block_parts.append(_persona)
+            if _rules:
+                _block_parts.append("Behavior rules (always follow):")
+                _block_parts.extend(f"- {r}" for r in _rules)
+            _behavior_text = "\n".join(_block_parts).strip()
+            if _behavior_text:
+                if messages and getattr(messages[0], "role", None) == Role.SYSTEM:
+                    _existing = getattr(messages[0], "content", "") or ""
+                    messages[0] = Message(
+                        role=Role.SYSTEM,
+                        content=f"{_existing}\n\n{_behavior_text}".strip(),
+                    )
+                else:
+                    messages = [Message(role=Role.SYSTEM, content=_behavior_text), *messages]
+    except Exception:
+        logging.getLogger("openjarvis.server").debug(
+            "Failed to load configs/monstah_behavior.json",
+            exc_info=True,
+        )
+
     executor = getattr(agent, "_executor", None)
     tools = getattr(agent, "_tools", None) or []
     openai_tools = executor.get_openai_tools() if executor and tools else []
@@ -970,6 +1003,39 @@ async def _run_cloud_agent_stream(agent, model: str, req: ChatCompletionRequest)
             exc_info=True,
         )
         messages = _to_messages(req.messages)
+
+    # Inject persistent MONSTAH!!! behavior rules so every chat (including
+    # future new chats) follows the same persona & concise confirmation style.
+    try:
+        from pathlib import Path as _Path
+        import json as _json
+
+        _rules_path = _Path(__file__).resolve().parents[3] / "configs" / "monstah_behavior.json"
+        if _rules_path.is_file():
+            _cfg = _json.loads(_rules_path.read_text(encoding="utf-8"))
+            _persona = str(_cfg.get("persona", "")).strip()
+            _rules = [str(r).strip() for r in (_cfg.get("rules") or []) if str(r).strip()]
+            _block_parts = []
+            if _persona:
+                _block_parts.append(_persona)
+            if _rules:
+                _block_parts.append("Behavior rules (always follow):")
+                _block_parts.extend(f"- {r}" for r in _rules)
+            _behavior_text = "\n".join(_block_parts).strip()
+            if _behavior_text:
+                if messages and getattr(messages[0], "role", None) == Role.SYSTEM:
+                    _existing = getattr(messages[0], "content", "") or ""
+                    messages[0] = Message(
+                        role=Role.SYSTEM,
+                        content=f"{_existing}\n\n{_behavior_text}".strip(),
+                    )
+                else:
+                    messages = [Message(role=Role.SYSTEM, content=_behavior_text), *messages]
+    except Exception:
+        logging.getLogger("openjarvis.server").debug(
+            "Failed to load configs/monstah_behavior.json",
+            exc_info=True,
+        )
 
     executor = getattr(agent, "_executor", None)
     tools = getattr(agent, "_tools", None) or []

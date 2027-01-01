@@ -1398,6 +1398,53 @@ def include_all_routes(app) -> None:
     except Exception:
         logger.debug("WebSocket bridge not available", exc_info=True)
 
+    app.include_router(behavior_router)
+
+
+# ---- MONSTAH!!! Behavior Prompt & Rules ----
+behavior_router = APIRouter(prefix="/v1", tags=["behavior"])
+
+_BEHAVIOR_FILE = Path(__file__).resolve().parents[3] / "configs" / "monstah_behavior.json"
+
+
+class BehaviorUpdateRequest(BaseModel):
+    name: str = "MONSTAH!!!"
+    persona: str = ""
+    rules: List[str] = []
+
+
+@behavior_router.get("/behavior")
+async def get_behavior_rules() -> Dict[str, Any]:
+    if not _BEHAVIOR_FILE.is_file():
+        return {"name": "MONSTAH!!!", "persona": "", "rules": []}
+    try:
+        data = json.loads(_BEHAVIOR_FILE.read_text(encoding="utf-8"))
+        return {
+            "name": str(data.get("name", "MONSTAH!!!")),
+            "persona": str(data.get("persona", "")),
+            "rules": [str(r) for r in (data.get("rules") or [])],
+        }
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to read behavior rules: {exc}")
+
+
+@behavior_router.put("/behavior")
+async def update_behavior_rules(body: BehaviorUpdateRequest) -> Dict[str, Any]:
+    cleaned = {
+        "name": body.name.strip() or "MONSTAH!!!",
+        "persona": body.persona.strip(),
+        "rules": [r.strip() for r in body.rules if r.strip()],
+    }
+    try:
+        _BEHAVIOR_FILE.parent.mkdir(parents=True, exist_ok=True)
+        _BEHAVIOR_FILE.write_text(
+            json.dumps(cleaned, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        return {"status": "saved", **cleaned}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to save behavior rules: {exc}")
+
 
 __all__ = [
     "include_all_routes",
@@ -1414,4 +1461,5 @@ __all__ = [
     "speech_router",
     "feedback_router",
     "optimize_router",
+    "behavior_router",
 ]

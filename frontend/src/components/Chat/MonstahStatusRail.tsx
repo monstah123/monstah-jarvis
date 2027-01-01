@@ -1,9 +1,13 @@
 import { useEffect, useRef } from 'react';
 import { Mic, Cpu, Volume2 } from 'lucide-react';
+import { getLiveMicLevel } from '../../lib/audioLevel';
 import type { MonstahCoreMode } from './MonstahCore';
 
 interface MonstahStatusRailProps {
   mode: MonstahCoreMode;
+  onListeningClick?: () => void;
+  onThinkingClick?: () => void;
+  onSpeakingClick?: () => void;
 }
 
 interface RingSpec {
@@ -53,9 +57,13 @@ const RINGS: RingSpec[] = [
 function JarvisCircularGauge({
   spec,
   active,
+  onClick,
+  title,
 }: {
   spec: RingSpec;
   active: boolean;
+  onClick?: () => void;
+  title?: string;
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const activeRef = useRef(active);
@@ -168,11 +176,12 @@ function JarvisCircularGauge({
 
       // 5. Mode-specific animated inner layer
       if (spec.id === 'listening') {
-        // Expanding yellow sonar ripples + radial mic spikes
+        // Expanding yellow sonar ripples + real-time mic-reactive spikes
+        const liveMic = activeRef.current ? getLiveMicLevel() : 0;
         for (let p = 0; p < 2; p++) {
           const ph = ((t * 0.65 + p * 0.5) % 1 + 1) % 1;
-          const r = 24 + ph * 31;
-          const a = (1 - ph) * (0.28 + energy * 0.45);
+          const r = 24 + ph * (28 + liveMic * 12);
+          const a = (1 - ph) * (0.28 + energy * 0.35 + liveMic * 0.35);
           ctx.strokeStyle = `rgba(${rgb}, ${a})`;
           ctx.lineWidth = 1.4;
           ctx.beginPath();
@@ -185,7 +194,7 @@ function JarvisCircularGauge({
         for (let i = 0; i < bars; i++) {
           const a = (i / bars) * Math.PI * 2;
           const w = Math.abs(Math.sin(i * 0.9 + t * 3.8) * Math.cos(i * 0.4 - t * 2.1));
-          const len = 3 + w * (5 + energy * 12);
+          const len = 3 + w * (4 + energy * 7 + liveMic * 16);
           ctx.strokeStyle = `rgba(${rgb}, ${(0.42 + w * 0.5) * alphaScale})`;
           ctx.lineWidth = 1.8;
           ctx.lineCap = 'round';
@@ -304,8 +313,11 @@ function JarvisCircularGauge({
   const Icon = spec.icon;
 
   return (
-    <div
-      className="relative flex flex-col items-center rounded-xl px-2 py-2.5 transition-all duration-300"
+    <button
+      type="button"
+      onClick={onClick}
+      title={title}
+      className="relative flex flex-col items-center rounded-xl px-2 py-2.5 transition-all duration-300 cursor-pointer hover:scale-[1.03] active:scale-[0.98] focus:outline-none w-full"
       style={{
         background: active
           ? `linear-gradient(180deg, rgba(${spec.rgb}, 0.14) 0%, rgba(5, 10, 10, 0.88) 100%)`
@@ -370,11 +382,31 @@ function JarvisCircularGauge({
           {active ? spec.activeSub : spec.idleSub}
         </div>
       </div>
-    </div>
+    </button>
   );
 }
 
-export function MonstahStatusRail({ mode }: MonstahStatusRailProps) {
+export function MonstahStatusRail({
+  mode,
+  onListeningClick,
+  onThinkingClick,
+  onSpeakingClick,
+}: MonstahStatusRailProps) {
+  const actionMap = {
+    listening: {
+      onClick: onListeningClick,
+      title: mode === 'listening' ? 'Click to stop & send voice' : 'Click to start listening',
+    },
+    thinking: {
+      onClick: onThinkingClick,
+      title: 'Click to focus command input',
+    },
+    speaking: {
+      onClick: onSpeakingClick,
+      title: mode === 'speaking' ? 'Click to stop voice playback' : 'Voice output idle',
+    },
+  };
+
   return (
     <aside
       aria-label="MONSTAH!!! voice and neural core status"
@@ -399,6 +431,8 @@ export function MonstahStatusRail({ mode }: MonstahStatusRailProps) {
           key={spec.id}
           spec={spec}
           active={mode === spec.id}
+          onClick={actionMap[spec.id].onClick}
+          title={actionMap[spec.id].title}
         />
       ))}
     </aside>

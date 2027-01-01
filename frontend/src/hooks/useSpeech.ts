@@ -1,6 +1,7 @@
 import { useState, useCallback, useRef, useEffect } from 'react';
 import { transcribeAudio, fetchSpeechHealth } from '../lib/api';
 import { useAppStore } from '../lib/store';
+import { setLiveMicLevel } from '../lib/audioLevel';
 
 export type SpeechState = 'idle' | 'recording' | 'transcribing';
 
@@ -51,6 +52,7 @@ export function useSpeech(options: UseSpeechOptions = {}) {
     }
     silenceStartRef.current = null;
     hasSpeechRef.current = false;
+    setLiveMicLevel(0);
   }, []);
 
   const startSilenceMonitor = useCallback(
@@ -76,7 +78,6 @@ export function useSpeech(options: UseSpeechOptions = {}) {
         const RMS_THRESHOLD = 0.015;
 
         silenceTimerRef.current = window.setInterval(() => {
-          if (!autoSubmitRef.current) return;
           analyser.getByteTimeDomainData(data);
           let sum = 0;
           for (let i = 0; i < data.length; i++) {
@@ -84,6 +85,9 @@ export function useSpeech(options: UseSpeechOptions = {}) {
             sum += v * v;
           }
           const rms = Math.sqrt(sum / data.length);
+          // Push scaled real-time energy (0..1) for live HUD waveform & ring
+          setLiveMicLevel(Math.min(1, rms * 5.2));
+          if (!autoSubmitRef.current) return;
           const now = Date.now();
           if (rms > RMS_THRESHOLD) {
             hasSpeechRef.current = true;
@@ -96,7 +100,7 @@ export function useSpeech(options: UseSpeechOptions = {}) {
               onSilencePauseRef.current?.();
             }
           }
-        }, 100);
+        }, 50);
       } catch {
         // Silence detection is best-effort; manual click still works.
       }
@@ -214,9 +218,9 @@ export function useSpeech(options: UseSpeechOptions = {}) {
       mediaRecorderRef.current = recorder;
       setState('recording');
 
-      if (autoSubmitRef.current) {
-        startSilenceMonitor(stream);
-      }
+      // Always run the analyser while recording so the live waveform & ring
+      // react in real time to your voice (silence auto-submit stays gated).
+      startSilenceMonitor(stream);
     } catch (err) {
       setError('Microphone access denied');
       setState('idle');

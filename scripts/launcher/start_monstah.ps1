@@ -111,6 +111,7 @@ if ($appHost) {
             "--window-size=1440,920",
             "--no-first-run",
             "--no-default-browser-check",
+            "--autoplay-policy=no-user-gesture-required",
             "--disable-features=Translate"
         ) `
         -PassThru

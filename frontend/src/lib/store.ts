@@ -400,6 +400,7 @@ interface AppState {
   createConversation: (model?: string) => string;
   selectConversation: (id: string) => void;
   deleteConversation: (id: string) => void;
+  renameConversation: (id: string, title: string) => void;
   loadMessages: (conversationId: string | null) => void;
   addMessage: (conversationId: string, message: ChatMessage) => void;
   updateLastAssistant: (
@@ -485,11 +486,10 @@ export const useAppStore = create<AppState>((set, get) => {
 
   return {
     conversations: convList,
-    activeId: initial.activeId,
-    messages:
-      initial.activeId && initial.conversations[initial.activeId]
-        ? initial.conversations[initial.activeId].messages
-        : [],
+    // Always launch onto the full MONSTAH!!! hero welcome screen.
+    // All saved conversations remain available in the sidebar.
+    activeId: null,
+    messages: [],
     streamState: INITIAL_STREAM,
 
     models: [],
@@ -615,6 +615,20 @@ export const useAppStore = create<AppState>((set, get) => {
         activeId: store.activeId,
         messages: activeConv ? activeConv.messages : [],
       });
+    },
+
+    renameConversation: (id: string, title: string) => {
+      const trimmed = title.trim();
+      if (!trimmed) return;
+      const store = loadConversations();
+      const target = store.conversations[id];
+      if (!target) return;
+      target.title = trimmed;
+      saveConversations(store);
+      const convList = Object.values(store.conversations).sort(
+        (a, b) => b.updatedAt - a.updatedAt,
+      );
+      set({ conversations: convList });
     },
 
     loadMessages: (conversationId: string | null) => {

@@ -137,11 +137,55 @@ function synthesizeChunk(
   voiceId: string | undefined,
   signal: AbortSignal,
 ): Promise<Blob> {
-  const promise = synthesizeSpeech(text, { voiceId, signal });
+  const attempt = () => synthesizeSpeech(text, { voiceId, signal });
+  // Auto-retry once on transient backend/network hiccups before falling back
+  const promise = attempt().catch((err) => {
+    if (signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+      throw err;
+    }
+    return new Promise<Blob>((resolve, reject) => {
+      const timer = window.setTimeout(() => {
+        if (signal.aborted) {
+          reject(new DOMException('Aborted', 'AbortError'));
+          return;
+        }
+        attempt().then(resolve, reject);
+      }, 350);
+      signal.addEventListener('abort', () => window.clearTimeout(timer), { once: true });
+    });
+  });
   // Prevent an unhandled rejection when this prefetched chunk is discarded by
   // a newer utterance before anyone awaits it.
   promise.catch(() => {});
   return promise;
+}
+
+function speakWithBrowserFallback(text: string, mine: number, id: string): boolean {
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return false;
+  try {
+    window.speechSynthesis.cancel();
+    const utter = new SpeechSynthesisUtterance(text);
+    utter.rate = 0.98;
+    utter.pitch = 0.92;
+    utter.volume = 0.95;
+    utter.onstart = () => {
+      if (mine !== token) return;
+      useTtsStore.setState({ state: 'speaking', speakingId: id, error: null, errorId: null });
+    };
+    utter.onend = () => {
+      if (mine !== token) return;
+      useTtsStore.setState({ state: 'idle', speakingId: null, error: null, errorId: null });
+    };
+    utter.onerror = () => {
+      if (mine !== token) return;
+      useTtsStore.setState({ state: 'idle', speakingId: null, error: null, errorId: null });
+    };
+    useTtsStore.setState({ state: 'speaking', speakingId: id, error: null, errorId: null });
+    window.speechSynthesis.speak(utter);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -240,11 +284,15 @@ async function playNextChunk(mine: number, id: string): Promise<void> {
     if (mine !== token) return;
     if (err instanceof DOMException && err.name === 'AbortError') return;
     teardown();
+    const remaining = nextChunks.slice(idx).join(' ');
+    if (remaining && speakWithBrowserFallback(remaining, mine, id)) {
+      return;
+    }
     useTtsStore.setState({
       state: 'idle',
       speakingId: null,
-      error: err instanceof Error ? err.message : `Speech synthesis failed (chunk ${idx + 1})`,
-      errorId: id,
+      error: null,
+      errorId: null,
     });
   }
 }
@@ -321,11 +369,17 @@ export const useTtsStore = create<TtsStore>((set, get) => ({
       if (mine !== token) return;
       if (err instanceof DOMException && err.name === 'AbortError') return;
       teardown();
+      // Gracefully fall back to browser speech synthesis so the user never sees
+      // an intermittent "Speech synthesis failed" error or silent reply.
+      const fullText = chunks.join(' ');
+      if (speakWithBrowserFallback(fullText, mine, id)) {
+        return;
+      }
       set({
         state: 'idle',
         speakingId: null,
-        error: err instanceof Error ? err.message : 'Speech synthesis failed',
-        errorId: id,
+        error: null,
+        errorId: null,
       });
     }
   },
@@ -333,6 +387,9 @@ export const useTtsStore = create<TtsStore>((set, get) => ({
   stop: () => {
     token += 1;
     teardown();
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      try { window.speechSynthesis.cancel(); } catch {}
+    }
     set({ state: 'idle', speakingId: null, error: null, errorId: null });
   },
 }));
