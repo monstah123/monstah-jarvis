@@ -6,7 +6,12 @@ vi.mock('./api', () => ({
 }));
 
 import { synthesizeSpeech, fetchTtsHealth } from './api';
-import { useTtsStore, __resetTtsForTests, shouldAutoplayFinishedReply } from './tts';
+import {
+  useTtsStore,
+  __resetTtsForTests,
+  shouldAutoplayFinishedReply,
+  splitSpeechText,
+} from './tts';
 
 const synth = vi.mocked(synthesizeSpeech);
 const health = vi.mocked(fetchTtsHealth);
@@ -164,6 +169,34 @@ describe('shared voice output', () => {
   it('ignores empty text', async () => {
     await useTtsStore.getState().speak('m1', '   ');
     expect(synth).not.toHaveBeenCalled();
+  });
+
+  it('splits long replies into sentence-bounded chunks under the limit', () => {
+    const sentence = 'This is one fairly long sentence used to test chunking.';
+    const text = Array.from({ length: 8 }, () => sentence).join(' ');
+    const chunks = splitSpeechText(text, 120);
+
+    expect(chunks.length).toBeGreaterThan(1);
+    expect(chunks.every((chunk) => chunk.length <= 120)).toBe(true);
+    expect(chunks.join(' ')).toBe(text);
+  });
+
+  it('starts playing the first chunk while the rest synthesize', async () => {
+    const sentence = 'This sentence is deliberately long enough to force a second synthesis chunk for playback.';
+    const text = `${sentence} ${sentence} ${sentence}`;
+    synth.mockResolvedValue(new Blob(['mp3']));
+
+    await useTtsStore.getState().speak('m1', text);
+
+    expect(synth.mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(FakeAudio.instances).toHaveLength(1);
+
+    FakeAudio.instances[0].onended?.();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(FakeAudio.instances).toHaveLength(2);
+    expect(useTtsStore.getState().speakingId).toBe('m1');
+    expect(useTtsStore.getState().state).toBe('speaking');
   });
 
   it('probes the backend once no matter how many callers ask', () => {

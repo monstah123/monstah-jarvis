@@ -26,6 +26,22 @@ function applyTheme() {
 
 applyTheme();
 
+// In dev builds, clean up stale service-worker registrations and Cache Storage
+// left behind by earlier preview/PWA runs so DevTools Application data stays
+// tidy without manual clearing.
+if (import.meta.env.DEV && typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+  navigator.serviceWorker
+    .getRegistrations()
+    .then((regs) => Promise.all(regs.map((reg) => reg.unregister())))
+    .catch(() => {});
+  if (typeof caches !== 'undefined') {
+    caches
+      .keys()
+      .then((keys) => Promise.all(keys.map((key) => caches.delete(key))))
+      .catch(() => {});
+  }
+}
+
 // Fetch the API base URL from the Tauri backend before rendering.
 // This ensures JARVIS_PORT is defined in one place (the Rust backend).
 // In non-Tauri environments this is a no-op.

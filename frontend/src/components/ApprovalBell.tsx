@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Bell, CheckCircle, ChevronDown, ChevronUp, Clock, XCircle } from 'lucide-react';
 import { approveAction, denyAction, fetchPendingApprovals } from '../lib/api';
+import { useAppStore } from '../lib/store';
 import type { PendingApproval } from '../lib/api';
 
 const TIER_STYLES: Record<string, { label: string; color: string; bg: string }> = {
@@ -21,6 +22,7 @@ function timeAgo(iso: string): string {
 }
 
 export function ApprovalBell() {
+  const systemPanelOpen = useAppStore((s) => s.systemPanelOpen);
   const [approvals, setApprovals] = useState<PendingApproval[]>([]);
   const [open, setOpen] = useState(false);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
@@ -75,7 +77,12 @@ export function ApprovalBell() {
   const count = approvals.length;
 
   return (
-    <div ref={containerRef} className="fixed top-2 right-12 z-40">
+    <div
+      ref={containerRef}
+      className={`fixed top-1.5 z-40 transition-all duration-200 ${
+        systemPanelOpen ? 'right-[268px] xl:right-[288px]' : 'right-[72px]'
+      }`}
+    >
       {/* Bell trigger */}
       <button
         onClick={() => setOpen(o => !o)}

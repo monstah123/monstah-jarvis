@@ -131,3 +131,18 @@ learning.db
 minion_logs/
 *.oj-debug.json
 oj-debug.*.json
+
+# ---------------------------------------------------------------------------
+# MONSTAH!!! local secrets, keys, browser profiles & launcher runtime state
+# ---------------------------------------------------------------------------
+config.9router.yaml
+config.local.yaml
+config.*.local.yaml
+*.key
+*.pem
+credentials.json
+token.json
+scripts/launcher/app-profile/
+scripts/launcher/logs/
+scripts/launcher/pids.json
+frontend/tsconfig.tsbuildinfo

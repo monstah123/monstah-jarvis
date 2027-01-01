@@ -91,6 +91,17 @@ export function Sidebar() {
         }}
       >
         <div className="flex flex-col h-full w-[260px]">
+          {/* MONSTAH!!! Brand Header */}
+          <div className="monstah-brand-header px-4 py-3.5 border-b relative overflow-hidden">
+            <h1 className="monstah-brand-title text-xl font-black tracking-[0.14em] relative z-10">
+              MONSTAH!!!
+            </h1>
+            <p className="monstah-brand-subtitle text-[9.5px] font-semibold uppercase tracking-[0.16em] leading-snug mt-1 relative z-10">
+              Machine Operating Network System &amp; Task AI Host
+            </p>
+            <div className="monstah-brand-scanline" aria-hidden="true" />
+          </div>
+
           {/* Header */}
           <div className="flex items-center justify-between px-3 pt-3 pb-2">
             <button

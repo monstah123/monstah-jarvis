@@ -15,7 +15,7 @@ import type {
   TokenUsage,
 } from '../types';
 import type { ManagedAgent } from './api';
-import { isEmbedOnlyModel } from './model-capabilities';
+import { isCloudModelId, isEmbedOnlyModel } from './model-capabilities';
 import { serializeToolCallArguments } from './tool-call';
 
 export interface CachedConnector {
@@ -48,16 +48,157 @@ interface ConversationStore {
   activeId: string | null;
 }
 
+function readStored(key: string): string {
+  try {
+    return localStorage.getItem(key) ?? '';
+  } catch {
+    return '';
+  }
+}
+
 function generateId(): string {
   return Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 }
 
+// Keep localStorage bounded so old conversations never pile up into megabytes
+// of "site data" that has to be manually cleared from DevTools.
+const MAX_CONVERSATIONS = 50;
+const MAX_STORED_CHARS = 1_500_000;
+
+/**
+ * Trim a conversation store in place to sane limits. Returns true when
+ * anything was changed so callers can persist the cleaned-up version.
+ */
+function pruneConversationStore(
+  store: ConversationStore,
+  maxChars: number = MAX_STORED_CHARS,
+): boolean {
+  let changed = false;
+  if (!store.conversations || typeof store.conversations !== 'object') {
+    store.conversations = {};
+    changed = true;
+  }
+  if (store.version !== 1) {
+    store.version = 1;
+    changed = true;
+  }
+  const conversations = store.conversations;
+
+  // Drop malformed entries but keep empty chats: a newly-created conversation
+  // can be empty while a background stream owns it.
+  for (const [id, conv] of Object.entries(conversations)) {
+    if (!conv || typeof conv !== 'object') {
+      delete conversations[id];
+      changed = true;
+      continue;
+    }
+    if (!Array.isArray(conv.messages)) {
+      conv.messages = [];
+      changed = true;
+    }
+  }
+
+  // Cap conversation count, keeping the most recently active ones.
+  const sorted = Object.values(conversations).sort(
+    (a, b) => (b.updatedAt || 0) - (a.updatedAt || 0),
+  );
+  for (const conv of sorted.slice(MAX_CONVERSATIONS)) {
+    if (conv.id === store.activeId) continue;
+    delete conversations[conv.id];
+    changed = true;
+  }
+
+  let serialized = JSON.stringify(store);
+  let guard = 0;
+  while (serialized.length > maxChars && guard < 400) {
+    guard += 1;
+    const candidates = Object.values(conversations).sort(
+      (a, b) => (a.updatedAt || 0) - (b.updatedAt || 0),
+    );
+    if (candidates.length === 0) break;
+    const inactive = candidates.filter((c) => c.id !== store.activeId);
+    const victim = inactive[0] ?? candidates[0];
+
+    if (inactive.length > 0) {
+      // Remove the oldest non-active conversation first.
+      delete conversations[victim.id];
+      changed = true;
+    } else if (victim.messages.length > 2) {
+      // Only the active conversation remains: trim its oldest messages.
+      const dropCount = Math.max(1, Math.floor(victim.messages.length / 4));
+      victim.messages.splice(0, dropCount);
+      changed = true;
+    } else {
+      // Last resort: truncate very long message bodies.
+      let trimmed = false;
+      for (const message of victim.messages) {
+        const content = typeof message.content === 'string' ? message.content : '';
+        if (content.length > 4000) {
+          message.content = `${content.slice(0, 4000)}… [truncated]`;
+          trimmed = true;
+        }
+      }
+      if (!trimmed) break;
+      changed = true;
+    }
+    serialized = JSON.stringify(store);
+  }
+
+  if (store.activeId && !conversations[store.activeId]) {
+    const newest = Object.values(conversations).sort(
+      (a, b) => (b.updatedAt || 0) - (a.updatedAt || 0),
+    )[0];
+    store.activeId = newest?.id ?? null;
+    changed = true;
+  }
+  return changed;
+}
+
+// Streaming updates arrive several times a second. Coalesce their disk writes
+// instead of re-serializing the whole conversation store on every token flush.
+let pendingSave: ConversationStore | null = null;
+let pendingSaveTimer: ReturnType<typeof setTimeout> | null = null;
+const PENDING_SAVE_DELAY_MS = 350;
+
+function flushPendingConversationSave(): void {
+  if (pendingSaveTimer !== null) {
+    clearTimeout(pendingSaveTimer);
+    pendingSaveTimer = null;
+  }
+  const store = pendingSave;
+  pendingSave = null;
+  if (store) writeConversations(store);
+}
+
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('pagehide', flushPendingConversationSave);
+}
+
+function scheduleConversationSave(store: ConversationStore): void {
+  pendingSave = store;
+  if (pendingSaveTimer !== null) clearTimeout(pendingSaveTimer);
+  pendingSaveTimer = setTimeout(() => {
+    pendingSaveTimer = null;
+    const pending = pendingSave;
+    pendingSave = null;
+    if (pending) writeConversations(pending);
+  }, PENDING_SAVE_DELAY_MS);
+}
+
 function loadConversations(): ConversationStore {
+  // Any pending streaming update must land before a fresh read, otherwise an
+  // older snapshot from localStorage would overwrite newer in-memory content.
+  if (pendingSave) flushPendingConversationSave();
+  const empty = (): ConversationStore => ({
+    version: 1,
+    conversations: {},
+    activeId: null,
+  });
   try {
     const raw = localStorage.getItem(CONVERSATIONS_KEY);
-    if (!raw) return { version: 1, conversations: {}, activeId: null };
+    if (!raw) return empty();
     const parsed = JSON.parse(raw);
-    if (parsed.version === 1) {
+    if (parsed && parsed.version === 1) {
       let repaired = false;
       for (const conversation of Object.values(parsed.conversations ?? {}) as Conversation[]) {
         for (const message of conversation.messages ?? []) {
@@ -70,7 +211,8 @@ function loadConversations(): ConversationStore {
           }
         }
       }
-      if (repaired) {
+      const pruned = pruneConversationStore(parsed);
+      if (repaired || pruned) {
         try {
           localStorage.setItem(CONVERSATIONS_KEY, JSON.stringify(parsed));
         } catch {
@@ -81,14 +223,61 @@ function loadConversations(): ConversationStore {
       }
       return parsed;
     }
-    return { version: 1, conversations: {}, activeId: null };
+    return empty();
   } catch {
-    return { version: 1, conversations: {}, activeId: null };
+    // Corrupt JSON would otherwise make every load re-parse the same junk.
+    try {
+      localStorage.removeItem(CONVERSATIONS_KEY);
+    } catch {
+      // Storage unavailable/read-only; keep the app usable in memory.
+    }
+    return empty();
+  }
+}
+
+function writeConversations(store: ConversationStore): void {
+  try {
+    pruneConversationStore(store);
+    localStorage.setItem(CONVERSATIONS_KEY, JSON.stringify(store));
+    return;
+  } catch {
+    // Quota exceeded (or storage disabled): progressively trim and retry so
+    // streaming never crashes and the user does not have to clear site data.
+  }
+  try {
+    pruneConversationStore(store, 1_500_000);
+    localStorage.setItem(CONVERSATIONS_KEY, JSON.stringify(store));
+  } catch {
+    try {
+      pruneConversationStore(store, 400_000);
+      localStorage.setItem(CONVERSATIONS_KEY, JSON.stringify(store));
+    } catch {
+      // Finally give up persisting this update; in-memory state still works.
+    }
   }
 }
 
 function saveConversations(store: ConversationStore): void {
-  localStorage.setItem(CONVERSATIONS_KEY, JSON.stringify(store));
+  if (pendingSaveTimer !== null) {
+    clearTimeout(pendingSaveTimer);
+    pendingSaveTimer = null;
+  }
+  pendingSave = null;
+  writeConversations(store);
+}
+
+/** Remove persisted conversations and cancel any in-flight streaming save. */
+export function clearConversationStorage(): void {
+  if (pendingSaveTimer !== null) {
+    clearTimeout(pendingSaveTimer);
+    pendingSaveTimer = null;
+  }
+  pendingSave = null;
+  try {
+    localStorage.removeItem(CONVERSATIONS_KEY);
+  } catch {
+    // Storage unavailable; nothing persisted to clear.
+  }
 }
 
 export type ThemeMode = 'light' | 'dark' | 'system';
@@ -106,8 +295,16 @@ interface Settings {
   temperature: number;
   maxTokens: number;
   speechEnabled: boolean;
+  // Auto-stop voice recording after a pause and submit the transcript.
+  autoSubmitOnPause: boolean;
+  // How long the silence must last before auto-submitting (ms).
+  silencePauseMs: number;
   voiceOutputEnabled: boolean;
   voiceAutoplay: boolean;
+  // Selected TTS voice ID (empty = server default)
+  ttsVoiceId: string;
+  // Selected microphone device ID from enumerateDevices()
+  micDeviceId: string;
   // IANA time zone for dates in answers; '' = this device's zone.
   timeZone: string;
 }
@@ -118,26 +315,38 @@ function loadSettings(): Settings {
     apiUrl: '',
     apiKey: '',
     fontSize: 'default',
-    defaultModel: '',
+    defaultModel: 'my-combo',
     defaultAgent: '',
     temperature: 0.7,
     maxTokens: 4096,
     speechEnabled: false,
+    autoSubmitOnPause: false,
+    silencePauseMs: 2000,
     voiceOutputEnabled: false,
     voiceAutoplay: false,
+    ttsVoiceId: '',
+    micDeviceId: '',
     timeZone: '',
   };
   try {
     const raw = localStorage.getItem(SETTINGS_KEY);
     if (!raw) return defaults;
-    return { ...defaults, ...JSON.parse(raw) };
+    const merged = { ...defaults, ...JSON.parse(raw) };
+    if (!merged.defaultModel) {
+      merged.defaultModel = 'my-combo';
+    }
+    return merged;
   } catch {
     return defaults;
   }
 }
 
 function saveSettings(settings: Settings): void {
-  localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+  try {
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+  } catch {
+    // Storage full or unavailable: keep the in-memory setting change.
+  }
 }
 
 // ── Store ─────────────────────────────────────────────────────────────
@@ -285,7 +494,7 @@ export const useAppStore = create<AppState>((set, get) => {
 
     models: [],
     modelsLoading: true,
-    selectedModel: '',
+    selectedModel: loadSettings().defaultModel || 'my-combo',
     serverInfo: null,
     savings: null,
 
@@ -295,11 +504,11 @@ export const useAppStore = create<AppState>((set, get) => {
     sidebarOpen: true,
     systemPanelOpen: true,
 
-    optInEnabled: localStorage.getItem(OPTIN_KEY) === 'true',
-    optInDisplayName: localStorage.getItem(OPTIN_NAME_KEY) || '',
-    optInEmail: localStorage.getItem(OPTIN_EMAIL_KEY) || '',
-    optInAnonId: localStorage.getItem(OPTIN_ANONID_KEY) || crypto.randomUUID(),
-    optInModalSeen: localStorage.getItem(OPTIN_SEEN_KEY) === 'true',
+    optInEnabled: readStored(OPTIN_KEY) === 'true',
+    optInDisplayName: readStored(OPTIN_NAME_KEY),
+    optInEmail: readStored(OPTIN_EMAIL_KEY),
+    optInAnonId: readStored(OPTIN_ANONID_KEY) || crypto.randomUUID(),
+    optInModalSeen: readStored(OPTIN_SEEN_KEY) === 'true',
     optInModalOpen: false,
 
     // ── Conversations ───────────────────────────────────────────────
@@ -450,7 +659,7 @@ export const useAppStore = create<AppState>((set, get) => {
       researchTraces?: ResearchSearchTrace[],
       researchSources?: ResearchSource[],
     ) => {
-      const store = loadConversations();
+      const store = pendingSave ?? loadConversations();
       const conv = store.conversations[conversationId];
       if (!conv) return;
       const lastMsg = conv.messages[conv.messages.length - 1];
@@ -463,7 +672,7 @@ export const useAppStore = create<AppState>((set, get) => {
         if (researchTraces) lastMsg.researchTraces = researchTraces;
         if (researchSources) lastMsg.researchSources = researchSources;
         conv.updatedAt = Date.now();
-        saveConversations(store);
+        scheduleConversationSave(store);
         if (get().activeId === conversationId) {
           set({ messages: [...conv.messages] });
         }
@@ -493,17 +702,20 @@ export const useAppStore = create<AppState>((set, get) => {
         const chatModels = models.filter((m) => !isEmbedOnlyModel(m.id));
         const preferred =
           (state.settings.defaultModel &&
-            chatModels.some((m) => m.id === state.settings.defaultModel) &&
+            (chatModels.some((m) => m.id === state.settings.defaultModel) ||
+              isCloudModelId(state.settings.defaultModel)) &&
             state.settings.defaultModel) ||
-          chatModels[0]?.id ||
-          models.find((m) => !isEmbedOnlyModel(m.id))?.id ||
-          '';
+          'my-combo';
 
         const currentIsBad =
           !!state.selectedModel && isEmbedOnlyModel(state.selectedModel);
+        // Direct-cloud models (my-combo, oc/*, 9router/*, ...) are routed
+        // via cloud_router and never appear in the installed-model list, so
+        // don't treat them as deleted local models when that list refreshes.
         const currentMissing =
           !!state.selectedModel &&
-          !models.some((m) => m.id === state.selectedModel);
+          !models.some((m) => m.id === state.selectedModel) &&
+          !isCloudModelId(state.selectedModel);
 
         if (!state.selectedModel || currentIsBad || currentMissing) {
           // Prefer a real chat model. If none exist, clear a bad/missing
@@ -516,7 +728,14 @@ export const useAppStore = create<AppState>((set, get) => {
         return { models };
       }),
     setModelsLoading: (loading: boolean) => set({ modelsLoading: loading }),
-    setSelectedModel: (model: string) => set({ selectedModel: model }),
+    setSelectedModel: (model: string) => {
+      // Remember the choice so a reload restores it instead of falling back
+      // to the first installed model. setModels() accepts any cloud model ID
+      // as a valid default even though it is absent from /v1/models.
+      const updated = { ...get().settings, defaultModel: model };
+      saveSettings(updated);
+      set({ selectedModel: model, settings: updated });
+    },
     setServerInfo: (info: ServerInfo | null) => set({ serverInfo: info }),
     setSavings: (data: SavingsData | null) => set({ savings: data }),
     incrementSavings: (usage: TokenUsage) => {

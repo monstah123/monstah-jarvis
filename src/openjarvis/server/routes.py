@@ -162,9 +162,16 @@ async def chat_completions(request_body: ChatCompletionRequest, request: Request
     engine = request.app.state.engine
     agent = getattr(request.app.state, "agent", None)
     model = request_body.model
+    # Check if model is a cloud model that should route through cloud router
+    from openjarvis.server.cloud_router import is_cloud_model
+    is_cloud = is_cloud_model(model)
+    # Use agent for cloud models even when tools are provided, so local tools
+    # (like pc_commands) are available. For non-cloud models, keep the
+    # existing behavior: bypass agent when client supplies tools to return
+    # raw OpenAI-compat tool_calls (#414).
     use_server_agent = (
         agent is not None
-        and not request_body.tools
+        and (not request_body.tools or is_cloud)
         and (not request_body.stream or bool(getattr(agent, "_tools", None)))
     )
 
@@ -688,6 +695,134 @@ def _get_agent_model_lock(agent: Any) -> threading.Lock:
         return lock
 
 
+def _handle_cloud_agent(
+    agent,
+    model: str,
+    req: ChatCompletionRequest,
+    complexity_info=None,
+    *,
+    trace_store=None,
+    bus=None,
+) -> ChatCompletionResponse:
+    """Run a cloud model through the agent's tool loop via the cloud router.
+
+    The configured local engine (nim/vllm/ollama) cannot serve cloud model IDs,
+    so instead of delegating to ``agent.run()`` (which calls the engine), we
+    run the same tool-calling loop here using the cloud router as the model
+    backend and the agent's ``ToolExecutor`` for tool execution.
+    """
+    import asyncio as _asyncio
+
+    from openjarvis.agents._stubs import AgentContext
+    from openjarvis.core.types import ToolResult as _ToolResult, ToolCall, Message, Role
+    from openjarvis.server.cloud_router import _cloud_chat_completion
+
+    ctx = AgentContext()
+    if len(req.messages) > 1:
+        prior = _to_messages(req.messages[:-1])
+        for m in prior:
+            ctx.conversation.add(m)
+    input_text = req.messages[-1].content if req.messages else ""
+
+    # Build messages through the agent so its system prompt / persona is
+    # applied, falling back to the raw request messages.
+    try:
+        if hasattr(agent, "_build_messages"):
+            messages = agent._build_messages(
+                input_text,
+                ctx,
+                system_prompt=getattr(agent, "_system_prompt", None),
+            )
+        else:
+            messages = _to_messages(req.messages)
+    except Exception:
+        logging.getLogger("openjarvis.server").debug(
+            "Agent message build failed in cloud path; using raw messages",
+            exc_info=True,
+        )
+        messages = _to_messages(req.messages)
+
+    executor = getattr(agent, "_executor", None)
+    tools = getattr(agent, "_tools", None) or []
+    openai_tools = executor.get_openai_tools() if executor and tools else []
+    max_turns = getattr(agent, "_max_turns", 5) or 5
+
+    async def _run_loop():
+        total_prompt = 0
+        total_completion = 0
+        final_content = ""
+        for _turn in range(max_turns):
+            data = await _cloud_chat_completion(
+                model,
+                messages,
+                openai_tools or None,
+                req.temperature,
+                req.max_tokens,
+            )
+            usage = data.get("usage", {}) or {}
+            total_prompt += int(usage.get("prompt_tokens", 0) or 0)
+            total_completion += int(usage.get("completion_tokens", 0) or 0)
+            choices = data.get("choices") or []
+            if not choices:
+                break
+            choice = choices[0]
+            msg = choice.get("message", {}) or {}
+            content = msg.get("content") or ""
+            raw_tool_calls = msg.get("tool_calls") or []
+            if not raw_tool_calls:
+                final_content = content
+                break
+
+            tool_calls = []
+            for tc in raw_tool_calls:
+                fn = tc.get("function", {}) or {}
+                tool_calls.append(
+                    ToolCall(
+                        id=tc.get("id", ""),
+                        name=fn.get("name", ""),
+                        arguments=fn.get("arguments", "{}"),
+                    )
+                )
+            messages.append(
+                Message(role=Role.ASSISTANT, content=content, tool_calls=tool_calls)
+            )
+            for tc in tool_calls:
+                if executor is None:
+                    result = _ToolResult(
+                        tool_name=tc.name,
+                        content=f"Unknown tool: {tc.name}",
+                        success=False,
+                    )
+                else:
+                    result = executor.execute(tc)
+                messages.append(
+                    Message(
+                        role=Role.TOOL,
+                        content=result.content,
+                        tool_call_id=tc.id,
+                        name=tc.name,
+                    )
+                )
+        return final_content, total_prompt, total_completion
+
+    content, total_prompt, total_completion = _asyncio.run(_run_loop())
+    return ChatCompletionResponse(
+        model=model,
+        choices=[
+            Choice(
+                message=ChoiceMessage(role="assistant", content=content),
+                finish_reason="stop",
+            )
+        ],
+        usage=UsageInfo(
+            prompt_tokens=total_prompt,
+            completion_tokens=total_completion,
+            total_tokens=total_prompt + total_completion,
+        ),
+        complexity=complexity_info,
+    )
+
+
 def _handle_agent(
     agent,
     model: str,
@@ -707,6 +842,29 @@ def _handle_agent(
     (``check_readiness``, min 20 traces) could never open.
     """
     from openjarvis.agents._stubs import AgentContext
+
+    # Cloud models (OpenAI, Anthropic, 9router, etc.) bypass the agent's
+    # local engine and go through the cloud router, but still run the
+    # agent's tool loop so server-side tools (e.g. pc_commands) execute.
+    agent_engine = getattr(agent, "_engine", None)
+    if agent_engine is not None:
+        try:
+            use_cloud = _uses_direct_cloud_router(agent_engine, model)
+        except Exception:
+            logging.getLogger("openjarvis.server").debug(
+                "Cloud router check in _handle_agent failed",
+                exc_info=True,
+            )
+            use_cloud = False
+        if use_cloud:
+            return _handle_cloud_agent(
+                agent,
+                model,
+                req,
+                complexity_info,
+                trace_store=trace_store,
+                bus=bus,
+            )
 
     # Build context from prior messages
     ctx = AgentContext()
@@ -771,6 +929,168 @@ def _handle_agent(
     )
 
 
+async def _run_cloud_agent_stream(agent, model: str, req: ChatCompletionRequest):
+    """Run the agent's tool loop against a cloud model, streaming as it goes.
+
+    Yields small event dicts consumed by ``_handle_agent_stream``:
+      ``{"type": "content", "text": ...}``
+      ``{"type": "event", "event": "tool_call_start"|"tool_call_end", "data": json}``
+      ``{"type": "done", "usage": {...}}``
+    """
+    import json as _json
+    import time as _time
+
+    from openjarvis.agents._stubs import AgentContext
+    from openjarvis.core.types import Message, Role
+    from openjarvis.core.types import ToolCall as _ToolCall
+    from openjarvis.core.types import ToolResult as _ToolResult
+    from openjarvis.server.cloud_router import stream_cloud_with_tools
+
+    ctx = AgentContext()
+    if len(req.messages) > 1:
+        prior = _to_messages(req.messages[:-1])
+        for m in prior:
+            ctx.conversation.add(m)
+    input_text = req.messages[-1].content if req.messages else ""
+
+    # Reuse the agent's message builder so its system prompt/persona and runtime
+    # context (time zone, etc.) match the non-streaming path.
+    try:
+        if hasattr(agent, "_build_messages"):
+            messages = agent._build_messages(
+                input_text,
+                ctx,
+                system_prompt=getattr(agent, "_system_prompt", None),
+            )
+        else:
+            messages = _to_messages(req.messages)
+    except Exception:
+        logging.getLogger("openjarvis.server").debug(
+            "Agent message build failed in cloud stream path; using raw messages",
+            exc_info=True,
+        )
+        messages = _to_messages(req.messages)
+
+    executor = getattr(agent, "_executor", None)
+    tools = getattr(agent, "_tools", None) or []
+    openai_tools = executor.get_openai_tools() if executor and tools else []
+    max_turns = getattr(agent, "_max_turns", 5) or 5
+
+    total_prompt = 0
+    total_completion = 0
+
+    for _turn in range(max_turns):
+        tool_acc: dict[int, dict[str, Any]] = {}
+        content_parts: list[str] = []
+        saw_tool_calls = False
+
+        async for sc in stream_cloud_with_tools(
+            model,
+            messages,
+            openai_tools or None,
+            req.temperature,
+            req.max_tokens,
+        ):
+            usage = getattr(sc, "usage", None) or {}
+            if usage:
+                total_prompt += int(usage.get("prompt_tokens", 0) or 0)
+                total_completion += int(usage.get("completion_tokens", 0) or 0)
+            content_delta = getattr(sc, "content", None)
+            if content_delta:
+                content_parts.append(content_delta)
+                yield {"type": "content", "text": content_delta}
+            raw_tool_calls = getattr(sc, "tool_calls", None)
+            if raw_tool_calls:
+                saw_tool_calls = True
+                for tc in raw_tool_calls:
+                    idx = int(tc.get("index", 0) or 0)
+                    entry = tool_acc.setdefault(
+                        idx,
+                        {"id": "", "name": "", "arguments": ""},
+                    )
+                    if tc.get("id"):
+                        entry["id"] = tc["id"]
+                    fn = tc.get("function") or {}
+                    name_piece = fn.get("name")
+                    if name_piece and name_piece != entry["name"]:
+                        # Some routers stream the full name once, others split
+                        # it; appending only when it differs handles both.
+                        entry["name"] += name_piece
+                    args_piece = fn.get("arguments")
+                    if args_piece:
+                        entry["arguments"] += args_piece
+
+        if not saw_tool_calls:
+            break
+
+        tool_calls = []
+        for idx in sorted(tool_acc):
+            entry = tool_acc[idx]
+            if not entry["name"]:
+                continue
+            tool_calls.append(
+                _ToolCall(
+                    id=entry["id"] or f"call_{uuid.uuid4().hex[:12]}",
+                    name=entry["name"],
+                    arguments=entry["arguments"] or "{}",
+                )
+            )
+        if not tool_calls:
+            break
+
+        content = "".join(content_parts)
+        messages.append(
+            Message(role=Role.ASSISTANT, content=content, tool_calls=tool_calls)
+        )
+        for tc in tool_calls:
+            yield {
+                "type": "event",
+                "event": "tool_call_start",
+                "data": _json.dumps(
+                    {"tool": tc.name, "arguments": tc.arguments}
+                ),
+            }
+            started = _time.time()
+            if executor is None:
+                result = _ToolResult(
+                    tool_name=tc.name,
+                    content=f"Unknown tool: {tc.name}",
+                    success=False,
+                )
+            else:
+                result = await asyncio.to_thread(executor.execute, tc)
+            latency = round(_time.time() - started, 3)
+            messages.append(
+                Message(
+                    role=Role.TOOL,
+                    content=result.content,
+                    tool_call_id=tc.id,
+                    name=tc.name,
+                )
+            )
+            yield {
+                "type": "event",
+                "event": "tool_call_end",
+                "data": _json.dumps(
+                    {
+                        "tool": tc.name,
+                        "success": bool(result.success),
+                        "result": str(result.content)[:4000],
+                        "latency": latency,
+                    }
+                ),
+            }
+
+    yield {
+        "type": "done",
+        "usage": {
+            "prompt_tokens": total_prompt,
+            "completion_tokens": total_completion,
+            "total_tokens": total_prompt + total_completion,
+        },
+    }
+
+
 async def _handle_agent_stream(
     agent,
     model: str,
@@ -807,46 +1127,122 @@ async def _handle_agent_stream(
         )
         yield f"data: {first_chunk.model_dump_json()}\n\n"
 
-        try:
-            response = await asyncio.to_thread(
-                _handle_agent,
-                agent,
-                model,
-                req,
-                complexity_info,
-                trace_store=trace_store,
-                bus=bus,
-            )
-        except Exception as exc:
-            logging.getLogger("openjarvis.server").error(
-                "Agent stream error: %s",
-                exc,
-                exc_info=True,
-            )
-            error_chunk = ChatCompletionChunk(
-                id=chunk_id,
-                model=model,
-                choices=[
-                    StreamChoice(
-                        delta=DeltaMessage(
-                            content=f"Sorry, an error occurred: {exc}",
-                        ),
-                        finish_reason="stop",
-                    )
-                ],
-            )
-            yield f"data: {error_chunk.model_dump_json()}\n\n"
-            yield "data: [DONE]\n\n"
-            return
+        # Cloud models bypass the local engine, so stream their tokens live
+        # instead of waiting for the whole tool loop to finish. Non-cloud
+        # agents keep the existing thread-offloaded path.
+        agent_engine = getattr(agent, "_engine", None)
+        use_cloud = False
+        if agent_engine is not None:
+            try:
+                use_cloud = await asyncio.to_thread(
+                    _uses_direct_cloud_router, agent_engine, model
+                )
+            except Exception:
+                logging.getLogger("openjarvis.server").debug(
+                    "Cloud router check in agent stream failed",
+                    exc_info=True,
+                )
+                use_cloud = False
 
-        content = _response_content(response)
-        if content:
-            content_chunk = ChatCompletionChunk(
-                id=chunk_id,
-                model=model,
-                choices=[StreamChoice(delta=DeltaMessage(content=content))],
+        content = ""
+        audio_meta = None
+        usage_dict: dict[str, Any] = {}
+        telemetry_engine = "cloud" if use_cloud else None
+
+        if use_cloud:
+            try:
+                async for item in _run_cloud_agent_stream(agent, model, req):
+                    kind = item.get("type")
+                    if kind == "content":
+                        text = item.get("text") or ""
+                        if not text:
+                            continue
+                        content += text
+                        content_chunk = ChatCompletionChunk(
+                            id=chunk_id,
+                            model=model,
+                            choices=[
+                                StreamChoice(delta=DeltaMessage(content=text))
+                            ],
+                        )
+                        yield f"data: {content_chunk.model_dump_json()}\n\n"
+                    elif kind == "event":
+                        yield (
+                            f"event: {item['event']}\n"
+                            f"data: {item['data']}\n\n"
+                        )
+                    elif kind == "done":
+                        usage_dict = item.get("usage") or {}
+            except Exception as exc:
+                logging.getLogger("openjarvis.server").error(
+                    "Cloud agent stream error: %s",
+                    exc,
+                    exc_info=True,
+                )
+                err_text = f"Sorry, an error occurred: {exc}"
+                error_chunk = ChatCompletionChunk(
+                    id=chunk_id,
+                    model=model,
+                    choices=[
+                        StreamChoice(
+                            delta=DeltaMessage(content=err_text),
+                            finish_reason="stop",
+                        )
+                    ],
+                )
+                yield f"data: {error_chunk.model_dump_json()}\n\n"
+                yield "data: [DONE]\n\n"
+                return
+        else:
+            try:
+                response = await asyncio.to_thread(
+                    _handle_agent,
+                    agent,
+                    model,
+                    req,
+                    complexity_info,
+                    trace_store=trace_store,
+                    bus=bus,
+                )
+            except Exception as exc:
+                logging.getLogger("openjarvis.server").error(
+                    "Agent stream error: %s",
+                    exc,
+                    exc_info=True,
+                )
+                error_chunk = ChatCompletionChunk(
+                    id=chunk_id,
+                    model=model,
+                    choices=[
+                        StreamChoice(
+                            delta=DeltaMessage(
+                                content=f"Sorry, an error occurred: {exc}",
+                            ),
+                            finish_reason="stop",
+                        )
+                    ],
+                )
+                yield f"data: {error_chunk.model_dump_json()}\n\n"
+                yield "data: [DONE]\n\n"
+                return
+
+            content = _response_content(response)
+            if content:
+                content_chunk = ChatCompletionChunk(
+                    id=chunk_id,
+                    model=model,
+                    choices=[StreamChoice(delta=DeltaMessage(content=content))],
+                )
+                yield f"data: {content_chunk.model_dump_json()}\n\n"
+            usage_dict = response.usage.model_dump()
+            # ``_handle_agent`` already decided whether THIS run produced audio.
+            # Streaming used to drop that, leaving clients no way to tell a digest
+            # reply from any other, so the desktop UI asked /api/digest instead --
+            # a global question that says a digest exists, not that this answer is
+            # one. Carry the per-response answer here, like usage and complexity.
+            audio_meta = (
+                response.choices[0].message.audio if response.choices else None
             )
-            yield f"data: {content_chunk.model_dump_json()}\n\n"
 
         import json as _json
 
@@ -858,15 +1254,12 @@ async def _handle_agent_stream(
             ],
         )
         finish_data = _json.loads(finish_chunk.model_dump_json())
-        finish_data["usage"] = response.usage.model_dump()
+        finish_data["usage"] = usage_dict
+        if telemetry_engine:
+            finish_data.setdefault("telemetry", {})
+            finish_data["telemetry"]["engine"] = telemetry_engine
         if complexity_info is not None:
             finish_data["complexity"] = complexity_info.model_dump()
-        # ``_handle_agent`` already decided whether THIS run produced audio.
-        # Streaming used to drop that, leaving clients no way to tell a digest
-        # reply from any other, so the desktop UI asked /api/digest instead --
-        # a global question that says a digest exists, not that this answer is
-        # one. Carry the per-response answer here, like usage and complexity.
-        audio_meta = response.choices[0].message.audio if response.choices else None
         if audio_meta is not None:
             finish_data["audio"] = audio_meta.model_dump()
         yield f"data: {_json.dumps(finish_data)}\n\n"
@@ -935,13 +1328,25 @@ async def _handle_stream_tools(
 
         finish_reason = "stop"
         try:
-            async for sc in engine.stream_full(
-                messages,
-                model=model,
-                temperature=req.temperature,
-                max_tokens=req.max_tokens,
-                tools=req.tools,
-            ):
+            if use_cloud:
+                from openjarvis.server.cloud_router import stream_cloud_with_tools
+
+                tool_stream = stream_cloud_with_tools(
+                    model,
+                    messages,
+                    req.tools,
+                    req.temperature,
+                    req.max_tokens,
+                )
+            else:
+                tool_stream = engine.stream_full(
+                    messages,
+                    model=model,
+                    temperature=req.temperature,
+                    max_tokens=req.max_tokens,
+                    tools=req.tools,
+                )
+            async for sc in tool_stream:
                 if sc.content:
                     full_content += sc.content
                     content_chunk = ChatCompletionChunk(
@@ -1330,6 +1735,189 @@ async def delete_model(model_name: str, request: Request):
         )
 
     return {"status": "deleted", "model": model_name}
+
+
+_CLOUD_KEY_NAMES = (
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "OPENROUTER_API_KEY",
+    "MINIMAX_API_KEY",
+    "ATLASCLOUD_API_KEY",
+    "NINEROUTER_API_KEY",
+    "FREELLM_API_KEY",
+)
+
+# Lightweight authenticated GET per provider used to verify a key before it is
+# stored. Without this, /v1/cloud/keys only knows "a non-empty string exists"
+# and the GUI shows a wrong key as "Connected".
+_CLOUD_KEY_CHECKS: dict[str, tuple[str, dict[str, str], str]] = {
+    "OPENAI_API_KEY": (
+        "https://api.openai.com/v1/models",
+        {"Authorization": "Bearer {key}"},
+        "OpenAI",
+    ),
+    "ANTHROPIC_API_KEY": (
+        "https://api.anthropic.com/v1/models",
+        {"x-api-key": "{key}", "anthropic-version": "2023-06-01"},
+        "Anthropic",
+    ),
+    "GEMINI_API_KEY": (
+        "https://generativelanguage.googleapis.com/v1beta/models?key={key}",
+        {},
+        "Google Gemini",
+    ),
+    "GOOGLE_API_KEY": (
+        "https://generativelanguage.googleapis.com/v1beta/models?key={key}",
+        {},
+        "Google Gemini",
+    ),
+    "OPENROUTER_API_KEY": (
+        "https://openrouter.ai/api/v1/key",
+        {"Authorization": "Bearer {key}"},
+        "OpenRouter",
+    ),
+    "ATLASCLOUD_API_KEY": (
+        "https://api.atlascloud.ai/v1/models",
+        {"Authorization": "Bearer {key}"},
+        "Atlas Cloud",
+    ),
+    "MINIMAX_API_KEY": (
+        "https://api.minimax.io/v1/models",
+        {"Authorization": "Bearer {key}"},
+        "MiniMax",
+    ),
+}
+
+_CLOUD_LOCAL_ROUTERS = {
+    "NINEROUTER_API_KEY": ("NINEROUTER_BASE_URL", "http://localhost:20128/v1", "9router"),
+    "FREELLM_API_KEY": ("FREELLM_BASE_URL", "http://127.0.0.1:3001/v1", "FreeLLMAPI"),
+}
+
+
+async def _check_cloud_key(key_name: str, key_value: str) -> tuple[bool | None, str]:
+    """Verify an API key against its provider before persisting it.
+
+    Returns ``(True, "")`` when accepted, ``(False, reason)`` when the provider
+    explicitly rejects the key (HTTP 400/401/403), and ``(None, reason)`` when
+    verification was inconclusive (network error, unexpected status) — in that
+    case the key is still saved, since local routers may simply be offline.
+    """
+    import os
+
+    import httpx
+
+    if key_name in _CLOUD_LOCAL_ROUTERS:
+        env_var, default_base, label = _CLOUD_LOCAL_ROUTERS[key_name]
+        base = os.environ.get(env_var, default_base).rstrip("/")
+        url = f"{base}/models"
+        headers = {"Authorization": f"Bearer {key_value}"}
+    else:
+        spec = _CLOUD_KEY_CHECKS.get(key_name)
+        if spec is None:
+            return None, ""
+        url_template, headers_template, label = spec
+        url = url_template.format(key=key_value)
+        headers = {k: v.format(key=key_value) for k, v in headers_template.items()}
+
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.get(url, headers=headers)
+    except Exception as exc:  # noqa: BLE001 - network probe is best effort
+        return None, f"Could not reach {label} to verify the key: {exc}"
+
+    if 200 <= resp.status_code < 300:
+        return True, ""
+    if resp.status_code in (400, 401, 403):
+        return (
+            False,
+            f"{label} rejected this API key (HTTP {resp.status_code}). "
+            "Check the key and try again.",
+        )
+    if resp.status_code == 404:
+        # Provider exposes no probe endpoint we can use; don't block the save.
+        return None, ""
+    return (
+        None,
+        f"{label} returned HTTP {resp.status_code} while verifying the key.",
+    )
+
+
+def _read_cloud_env_file() -> dict[str, str]:
+    """Parse ~/.openjarvis/cloud-keys.env into a dict."""
+    keys_path = get_config_dir() / "cloud-keys.env"
+    out: dict[str, str] = {}
+    if not keys_path.exists():
+        return out
+    for raw in keys_path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        val = v.strip()
+        if len(val) >= 2 and (
+            (val.startswith('"') and val.endswith('"'))
+            or (val.startswith("'") and val.endswith("'"))
+        ):
+            val = val[1:-1]
+        out[k.strip()] = val
+    return out
+
+
+@router.get("/v1/cloud/keys")
+async def get_cloud_keys_status() -> dict[str, bool]:
+    """Return which cloud API keys are configured (env or cloud-keys.env).
+
+    Used by the browser GUI (non-desktop) so the Cloud Models tab can show
+    connected providers. Never returns the key values themselves.
+    """
+    import os
+
+    file_keys = _read_cloud_env_file()
+    return {
+        name: bool(file_keys.get(name) or os.environ.get(name))
+        for name in _CLOUD_KEY_NAMES
+    }
+
+
+@router.post("/v1/cloud/keys")
+async def set_cloud_key(request: Request) -> dict[str, str]:
+    """Save or remove a cloud API key for the browser GUI.
+
+    Persists into ~/.openjarvis/cloud-keys.env and the process environment so
+    the cloud router picks it up immediately.
+    """
+    import os
+
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON body")
+    key_name = str(body.get("keyName", "")).strip() if isinstance(body, dict) else ""
+    key_value = str(body.get("keyValue", "")).strip() if isinstance(body, dict) else ""
+    if key_name not in _CLOUD_KEY_NAMES:
+        raise HTTPException(status_code=400, detail=f"Unsupported key name: {key_name}")
+
+    if key_value:
+        ok, reason = await _check_cloud_key(key_name, key_value)
+        if ok is False:
+            raise HTTPException(status_code=400, detail=reason)
+
+    file_keys = _read_cloud_env_file()
+    if key_value:
+        file_keys[key_name] = key_value
+        os.environ[key_name] = key_value
+    else:
+        file_keys.pop(key_name, None)
+        os.environ.pop(key_name, None)
+
+    keys_path = get_config_dir() / "cloud-keys.env"
+    keys_path.parent.mkdir(parents=True, exist_ok=True)
+    lines = [f"{k}={v}" for k, v in sorted(file_keys.items())]
+    keys_path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+
+    return {"keyName": key_name, "set": "true" if key_value else "false"}
 
 
 @router.post("/v1/cloud/reload")

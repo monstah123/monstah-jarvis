@@ -1055,9 +1055,14 @@ async def speech_health(request: Request):
     backend = getattr(request.app.state, "speech_backend", None)
     if backend is None:
         return {"available": False, "reason": "No speech backend configured"}
+    reason = None
+    quick = getattr(type(backend), "quick_health", None)
     try:
-        available = backend.health()
-        reason = None
+        if callable(quick):
+            available = bool(backend.quick_health())
+        else:
+            # Never block the event loop on a slow backend probe.
+            available = await asyncio.to_thread(backend.health)
     except Exception as exc:
         logger.exception("Speech health check failed")
         available = False
@@ -1182,12 +1187,23 @@ async def synthesize_speech(request: Request, body: SpeechSynthesizeRequest):
         logger.exception("Speech synthesis failed")
         raise HTTPException(status_code=500, detail="Speech synthesis failed") from exc
 
+    audio_format = (getattr(result, "format", "") or "wav").lower()
+    media_type = {
+        "mp3": "audio/mpeg",
+        "mpeg": "audio/mpeg",
+        "wav": "audio/wav",
+        "ogg": "audio/ogg",
+        "opus": "audio/ogg",
+        "flac": "audio/flac",
+    }.get(audio_format, "audio/wav")
+
     return Response(
         content=result.audio,
-        media_type="audio/wav",
+        media_type=media_type,
         headers={
             "X-Voice-Id": result.voice_id or voice_id,
             "X-Sample-Rate": str(result.sample_rate),
+            "X-Audio-Format": audio_format,
         },
     )
 
@@ -1205,6 +1221,25 @@ async def tts_health(request: Request):
         "backend": getattr(backend, "backend_id", ""),
         "voice_id": voice_id,
         "speed": speed,
+    }
+
+
+@speech_router.get("/tts/voices")
+async def tts_voices(request: Request):
+    """List available voices for the active TTS backend."""
+    backend = await _resolve_tts_backend(request)
+    if backend is None:
+        return {"voices": [], "backend": "", "reason": "No text-to-speech backend available"}
+
+    voices = []
+    if hasattr(backend, "available_voices"):
+        try:
+            voices = backend.available_voices()
+        except Exception:
+            voices = []
+    return {
+        "voices": voices,
+        "backend": getattr(backend, "backend_id", ""),
     }
 
 

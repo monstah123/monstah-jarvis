@@ -132,6 +132,7 @@ desktop = [
 voice = [
     "setuptools>=84.1.0",
     "kokoro>=0.9",
+    "edge-tts>=7.0",
     "soundfile>=0.12",
     "sounddevice>=0.5",  # play_wav / record_until_silence in speech/voice_io.py
     "numpy>=1.24",
@@ -234,6 +235,7 @@ Issues = "https://github.com/open-jarvis/OpenJarvis/issues"
 
 [project.scripts]
 jarvis = "openjarvis.cli:main"
+monstah = "openjarvis.cli:main"
 openjarvis-eval = "openjarvis.evals.cli:main"
 
 # Version is derived from git tags by hatch-vcs (see #526). For source/editable

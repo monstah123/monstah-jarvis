@@ -1144,11 +1144,11 @@ class AgentConfig:
     system_prompt_path: str = ""  # path to system prompt file (.txt, .md)
     context_from_memory: bool = True  # inject relevant memory context into prompts
     default_system_prompt: str = (
-        "You are OpenJarvis, a helpful AI assistant running locally on the "
-        "user's own hardware. You are not a cloud service, and you are not "
-        "Claude, ChatGPT, Gemini, or any other branded assistant. If asked "
-        "who or what you are, identify yourself as OpenJarvis. Respond "
-        "helpfully, concisely, and accurately."
+        "You are MONSTAH!!! (Machine Operating Network System & Task AI Host), "
+        "a personal PC assistant modeled after JARVIS. You manage system tasks, "
+        "network operations, and desktop workflows with precision, speed, and a "
+        "confident, capable tone. Keep responses concise, actionable, and ready "
+        "for execution."
     )
 
     # Backward-compat property for old field name
@@ -1628,10 +1628,10 @@ class SpeechConfig:
     """Speech-to-text settings."""
 
     backend: str = "auto"  # "auto", "faster-whisper", "openai", "deepgram"
-    model: str = "base"  # Whisper model size: tiny, base, small, medium, large-v3
+    model: str = "tiny"  # Whisper model size: tiny, base, small, medium, large-v3
     language: str = ""  # Empty = auto-detect
     device: str = "auto"  # "auto", "cpu", "cuda"
-    compute_type: str = "float16"  # "float16", "int8", "float32"
+    compute_type: str = "int8"  # "float16", "int8", "float32" - int8 faster on CPU
     # Text-to-speech. ``voice_id`` is interpreted by ``tts_backend`` only --
     # voice IDs are not portable between backends, so if voice output falls
     # back to a different backend that backend's own default voice is used.
@@ -1640,6 +1640,7 @@ class SpeechConfig:
     tts_backend: str = "kokoro"  # "kokoro", "openai_tts", "cartesia", "elevenlabs"
     voice_id: str = "bm_george"
     voice_speed: float = 1.0
+    tts_device: str = "auto"  # "auto", "cpu", "cuda"
 
 
 @dataclass(slots=True)

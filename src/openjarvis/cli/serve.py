@@ -26,7 +26,7 @@ from openjarvis.intelligence import (
 
 logger = logging.getLogger(__name__)
 
-_DEFAULT_TOOLS = frozenset({"think", "calculator", "web_search"})
+_DEFAULT_TOOLS = frozenset({"think", "calculator", "web_search", "pc_commands"})
 
 
 def _resolve_server_cors_origins(configured: object) -> list[str]:
@@ -291,6 +291,7 @@ def serve(
         or os.environ.get("GEMINI_API_KEY")
         or os.environ.get("GOOGLE_API_KEY")
         or os.environ.get("OPENROUTER_API_KEY")
+        or os.environ.get("NINEROUTER_API_KEY")
     )
     if _has_cloud and engine_name != "cloud":
         try:

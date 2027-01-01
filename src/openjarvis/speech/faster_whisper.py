@@ -42,6 +42,7 @@ class FasterWhisperBackend(SpeechBackend):
         self._compute_type = compute_type
         self._model: Optional[WhisperModel] = None
         self._last_error: Optional[str] = None
+        self._warm_started = False
 
     def _resolve_compute_type(self) -> str:
         """Pick a CTranslate2 compute type supported by the configured device."""
@@ -208,6 +209,44 @@ class FasterWhisperBackend(SpeechBackend):
             self._last_error = str(exc)
             logger.debug("Faster-Whisper health check failed: %s", exc)
             return False
+
+    def quick_health(self) -> bool:
+        """Report readiness without loading the model on the request path.
+
+        Loading Whisper can take several seconds on first call and used to
+        block the server event loop behind UI "Checking..." probes. If the
+        dependency is installed we report ready immediately and let the model
+        load lazily on the first transcription (or in the background).
+        """
+        if self._model is not None:
+            return True
+        if WhisperModel is None:
+            self._last_error = (
+                "faster-whisper is not installed. "
+                "Install with: uv sync --extra desktop"
+            )
+            return False
+        self._last_error = None
+        if getattr(self, "_warm_started", False):
+            return True
+        self._warm_started = True
+
+        # Warm the model without blocking the health response.
+        def _warm() -> None:
+            try:
+                self._ensure_model()
+            except Exception:
+                self._warm_started = False
+                logger.debug("Faster-Whisper background warm-up failed", exc_info=True)
+
+        try:
+            import threading
+
+            threading.Thread(target=_warm, name="whisper-warmup", daemon=True).start()
+        except Exception:
+            self._warm_started = False
+            logger.debug("Could not start Whisper warm-up thread", exc_info=True)
+        return True
 
     def last_error(self) -> Optional[str]:
         """Return the last model load or transcription error, if any."""

@@ -12,7 +12,7 @@ import {
   resolveChatEngine,
 } from '../../lib/chat-telemetry';
 import { MicButton } from './MicButton';
-import { useSpeech } from '../../hooks/useSpeech';
+import { useSpeech, type SpeechState } from '../../hooks/useSpeech';
 import type {
   ChatMessage,
   MessageTelemetry,
@@ -80,7 +80,11 @@ function useResearchCorpusSync(enabled: boolean): {
   return state;
 }
 
-export function InputArea() {
+interface InputAreaProps {
+  onSpeechStateChange?: (state: SpeechState) => void;
+}
+
+export function InputArea({ onSpeechStateChange }: InputAreaProps = {}) {
   const [input, setInput] = useState('');
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -104,13 +108,8 @@ export function InputArea() {
   const corpusSync = useResearchCorpusSync(deepResearch);
   const isCurrentChatStreaming = streamState.isStreaming && streamState.conversationId === activeId;
 
-  const {
-    state: speechState,
-    error: speechError,
-    available: speechAvailable,
-    startRecording,
-    stopRecording,
-  } = useSpeech();
+  // Ref for stopAndSend to break circular dependency with useSpeech
+  const stopAndSendRef = useRef<(() => Promise<void>) | null>(null);
 
   // Abort in-flight stream when the user switches models mid-generation.
   // This prevents errors from trying to continue a stream with a stale model.
@@ -128,34 +127,6 @@ export function InputArea() {
     prevModelRef.current = selectedModel;
   }, [selectedModel, streamState.isStreaming, resetStream]);
 
-  const micDisabled = !speechEnabled || !speechAvailable || streamState.isStreaming;
-  const micReason: 'not-enabled' | 'no-backend' | 'streaming' | undefined =
-    !speechEnabled ? 'not-enabled'
-    : !speechAvailable ? 'no-backend'
-    : streamState.isStreaming ? 'streaming'
-    : undefined;
-
-  useEffect(() => {
-    if (speechError) {
-      toast.error(speechError, { duration: 8000 });
-    }
-  }, [speechError]);
-
-  const handleMicClick = useCallback(async () => {
-    if (speechState === 'recording') {
-      try {
-        const text = await stopRecording();
-        if (text) {
-          setInput((prev) => (prev ? prev + ' ' + text : text));
-        }
-      } catch {
-        // Error is captured in useSpeech
-      }
-    } else {
-      await startRecording();
-    }
-  }, [speechState, startRecording, stopRecording]);
-
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
@@ -172,8 +143,8 @@ export function InputArea() {
     resetStream();
   }, [resetStream]);
 
-  const sendMessage = useCallback(async () => {
-    const content = input.trim();
+  const sendMessage = useCallback(async (contentOverride?: string) => {
+    const content = (contentOverride ?? input).trim();
     if (!content || streamState.isStreaming) return;
     if (!selectedModel) {
       toast.error('Pick a model first (⌘K)');
@@ -553,6 +524,53 @@ export function InputArea() {
     }
   };
 
+  const {
+    state: speechState,
+    error: speechError,
+    available: speechAvailable,
+    startRecording,
+    stopRecording,
+  } = useSpeech({ onSilencePause: () => stopAndSendRef.current?.() });
+
+  useEffect(() => {
+    onSpeechStateChange?.(speechState);
+  }, [speechState, onSpeechStateChange]);
+
+  const micDisabled = !speechEnabled || !speechAvailable || streamState.isStreaming;
+  const micReason: 'not-enabled' | 'no-backend' | 'streaming' | undefined =
+    !speechEnabled ? 'not-enabled'
+    : !speechAvailable ? 'no-backend'
+    : streamState.isStreaming ? 'streaming'
+    : undefined;
+
+  useEffect(() => {
+    if (speechError) {
+      toast.error(speechError, { duration: 8000 });
+    }
+  }, [speechError]);
+
+  const stopAndSend = useCallback(async () => {
+    try {
+      const text = await stopRecording();
+      if (text) sendMessage(text);
+    } catch {
+      // Error is captured in useSpeech
+    }
+  }, [stopRecording, sendMessage]);
+
+  // Update the ref after stopAndSend is defined
+  useEffect(() => {
+    stopAndSendRef.current = stopAndSend;
+  }, [stopAndSend]);
+
+  const handleMicClick = useCallback(async () => {
+    if (speechState === 'recording') {
+      await stopAndSend();
+    } else {
+      await startRecording();
+    }
+  }, [speechState, startRecording, stopAndSend]);
+
   return (
     <div className="px-4 pb-4 pt-2" style={{ maxWidth: 'var(--chat-max-width)', margin: '0 auto', width: '100%' }}>
       <div className="mb-2 flex flex-col gap-1">
@@ -600,7 +618,7 @@ export function InputArea() {
           value={input}
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={handleKeyDown}
-          placeholder={selectedModel ? 'Message OpenJarvis...' : 'Pick a model first (⌘K)...'}
+          placeholder={selectedModel ? 'Message MONSTAH!!!...' : 'Pick a model first (⌘K)...'}
           rows={1}
           className="flex-1 bg-transparent outline-none resize-none text-sm leading-relaxed"
           style={{ color: 'var(--color-text)', maxHeight: '200px' }}
@@ -624,7 +642,7 @@ export function InputArea() {
               reason={micReason}
             />
             <button
-              onClick={sendMessage}
+              onClick={() => sendMessage()}
               disabled={streamState.isStreaming || !input.trim() || modelLoading || !selectedModel}
               title={selectedModel ? 'Send message' : 'Pick a model first (⌘K)'}
               className="p-2 rounded-xl transition-colors shrink-0 cursor-pointer disabled:opacity-30 disabled:cursor-default"

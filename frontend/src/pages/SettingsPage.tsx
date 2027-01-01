@@ -18,12 +18,13 @@ import {
   Brain,
   RefreshCw,
 } from 'lucide-react';
-import { useAppStore, type ThemeMode } from '../lib/store';
+import { clearConversationStorage, useAppStore, type ThemeMode } from '../lib/store';
 import { deviceTimeZone, listTimeZones, resolveTimeZone, utcOffsetLabel } from '../lib/timezone';
 import {
   checkHealth,
   fetchSpeechHealth,
   fetchTtsHealth,
+  fetchTtsVoices,
   getMemoryStats,
   getInferenceSource,
   setInferenceSource,
@@ -36,6 +37,7 @@ import {
   type InferenceSource,
   type MemoryStats,
 } from '../lib/api';
+import { useSpeech } from '../hooks/useSpeech';
 import { isAutoUpdateDisabled, setAutoUpdateDisabled } from '../components/Desktop/UpdateChecker';
 
 const CLOUD_KEY_STATUS_CHANGED = 'openjarvis-cloud-key-status-changed';
@@ -76,23 +78,18 @@ function ApiKeyInput({
   const [hasKey, setHasKey] = useState(false);
   const [error, setError] = useState('');
   const desktopKeyStorage = isTauri();
-  const serverToolStorage = !desktopKeyStorage && !!toolName;
-  const canManage = desktopKeyStorage || serverToolStorage;
+  const canManage = true;
 
   const refresh = useCallback(async () => {
-    if (!canManage) {
-      setHasKey(false);
-      return;
-    }
     try {
-      const status = desktopKeyStorage
-        ? await getCloudKeyStatus()
-        : await fetchToolCredentialStatus(toolName!);
+      const status = (!desktopKeyStorage && toolName)
+        ? await fetchToolCredentialStatus(toolName)
+        : await getCloudKeyStatus();
       setHasKey(!!status[keyName]);
     } catch {
       setHasKey(false);
     }
-  }, [canManage, desktopKeyStorage, keyName, toolName]);
+  }, [desktopKeyStorage, keyName, toolName]);
 
   useEffect(() => {
     void refresh();
@@ -105,12 +102,10 @@ function ApiKeyInput({
     if (!next) return;
     setError('');
     try {
-      if (desktopKeyStorage) {
-        await saveCloudKey(keyName, next);
-      } else if (toolName) {
+      if (!desktopKeyStorage && toolName) {
         await saveToolCredentials(toolName, { [keyName]: next });
       } else {
-        return;
+        await saveCloudKey(keyName, next);
       }
       setValue('');
       setHasKey(true);
@@ -125,12 +120,10 @@ function ApiKeyInput({
   const remove = async () => {
     setError('');
     try {
-      if (desktopKeyStorage) {
-        await saveCloudKey(keyName, '');
-      } else if (toolName) {
+      if (!desktopKeyStorage && toolName) {
         await deleteToolCredential(toolName, keyName);
       } else {
-        return;
+        await saveCloudKey(keyName, '');
       }
       setValue('');
       setHasKey(false);
@@ -170,20 +163,15 @@ function ApiKeyInput({
 
 function CloudProviderStatus({ label, keyName }: { label: string; keyName: string }) {
   const [hasKey, setHasKey] = useState(false);
-  const desktopKeyStorage = isTauri();
 
   const refresh = useCallback(async () => {
-    if (!desktopKeyStorage) {
-      setHasKey(false);
-      return;
-    }
     try {
       const status = await getCloudKeyStatus();
       setHasKey(!!status[keyName]);
     } catch {
       setHasKey(false);
     }
-  }, [desktopKeyStorage, keyName]);
+  }, [keyName]);
 
   useEffect(() => {
     void refresh();
@@ -294,8 +282,71 @@ export function SettingsPage() {
   const serverInfo = useAppStore((s) => s.serverInfo);
   const [healthy, setHealthy] = useState<boolean | null>(null);
   const [speechBackendAvailable, setSpeechBackendAvailable] = useState<boolean | null>(null);
+  const [speechStatus, setSpeechStatus] = useState<'checking' | 'ready' | 'unavailable' | 'error'>('checking');
   const [ttsBackend, setTtsBackend] = useState<{ available: boolean; backend?: string; voice_id?: string } | null>(null);
+  const [ttsStatus, setTtsStatus] = useState<'checking' | 'ready' | 'unavailable' | 'error'>('checking');
+  const [ttsError, setTtsError] = useState('');
+  const [ttsVoices, setTtsVoices] = useState<string[]>([]);
   const [saved, setSaved] = useState(false);
+  const statusMountedRef = useRef(true);
+
+  const { devices: micDevices, refreshDevices: refreshMicDevices } = useSpeech();
+
+  const sleep = (ms: number) => new Promise((resolve) => window.setTimeout(resolve, ms));
+
+  const loadTtsStatus = useCallback(async () => {
+    setTtsStatus((prev) => (prev === 'ready' ? prev : 'checking'));
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        const health = await fetchTtsHealth();
+        if (!statusMountedRef.current) return;
+        setTtsBackend(health);
+        setTtsError('');
+        if (!health.available) {
+          setTtsStatus('unavailable');
+          return;
+        }
+        try {
+          const voices = await fetchTtsVoices();
+          if (!statusMountedRef.current) return;
+          setTtsVoices(voices.voices ?? []);
+        } catch {
+          // Voice list is optional; the backend itself is healthy.
+        }
+        setTtsStatus('ready');
+        return;
+      } catch (err) {
+        if (attempt < 2) {
+          await sleep(800);
+          continue;
+        }
+        if (!statusMountedRef.current) return;
+        setTtsStatus('error');
+        setTtsError(err instanceof Error ? err.message : 'Backend unreachable');
+      }
+    }
+  }, []);
+
+  const loadSpeechStatus = useCallback(async () => {
+    setSpeechStatus((prev) => (prev === 'ready' ? prev : 'checking'));
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        const health = await fetchSpeechHealth();
+        if (!statusMountedRef.current) return;
+        setSpeechBackendAvailable(health.available);
+        setSpeechStatus(health.available ? 'ready' : 'unavailable');
+        return;
+      } catch {
+        if (attempt < 2) {
+          await sleep(800);
+          continue;
+        }
+        if (!statusMountedRef.current) return;
+        setSpeechBackendAvailable(false);
+        setSpeechStatus('error');
+      }
+    }
+  }, []);
 
   const [autoUpdateEnabled, setAutoUpdateEnabled] = useState(() => !isAutoUpdateDisabled());
   const [updateCheckState, setUpdateCheckState] = useState<'idle' | 'checking' | 'available' | 'latest'>('idle');
@@ -384,24 +435,29 @@ export function SettingsPage() {
   }, []);
 
   useEffect(() => {
+    statusMountedRef.current = true;
     void refreshMemoryStatus();
-    const onFocus = () => { void refreshMemoryStatus(); };
+    const onFocus = () => {
+      void refreshMemoryStatus();
+      // Re-check speech health when the tab gains focus. Existing "ready"
+      // states stay visible while the refresh is in flight so the UI never
+      // flashes back to "Checking...".
+      void loadSpeechStatus();
+      void loadTtsStatus();
+    };
     window.addEventListener('focus', onFocus);
     return () => {
+      statusMountedRef.current = false;
       window.removeEventListener('focus', onFocus);
       ++memoryRequestId.current;
     };
-  }, [refreshMemoryStatus, settings.apiUrl]);
+  }, [refreshMemoryStatus, loadSpeechStatus, loadTtsStatus, settings.apiUrl]);
 
   useEffect(() => {
     checkHealth().then(setHealthy);
-    fetchSpeechHealth()
-      .then((h) => setSpeechBackendAvailable(h.available))
-      .catch(() => setSpeechBackendAvailable(false));
-    fetchTtsHealth()
-      .then((h) => setTtsBackend(h))
-      .catch(() => setTtsBackend({ available: false }));
-  }, []);
+    void loadSpeechStatus();
+    void loadTtsStatus();
+  }, [loadSpeechStatus, loadTtsStatus]);
 
   const showSaved = () => {
     setSaved(true);
@@ -449,7 +505,7 @@ export function SettingsPage() {
       setTimeout(() => setConfirmClear(false), 3000);
       return;
     }
-    localStorage.removeItem('openjarvis-conversations');
+    clearConversationStorage();
     useAppStore.getState().loadConversations();
     setConfirmClear(false);
     showSaved();
@@ -480,7 +536,7 @@ export function SettingsPage() {
         <div className="flex flex-col gap-4">
           {/* Appearance */}
           <Section title="Appearance">
-            <SettingRow label="Theme" description="Choose how OpenJarvis looks">
+            <SettingRow label="Theme" description="Choose how MONSTAH!!! looks">
               <div className="flex gap-1 p-0.5 rounded-lg" style={{ background: 'var(--color-bg-secondary)' }}>
                 {themeOptions.map((opt) => {
                   const isActive = settings.theme === opt.value;
@@ -652,6 +708,7 @@ export function SettingsPage() {
                 <CloudProviderStatus label="Google" keyName="GEMINI_API_KEY" />
                 <CloudProviderStatus label="OpenRouter" keyName="OPENROUTER_API_KEY" />
                 <CloudProviderStatus label="Atlas Cloud" keyName="ATLASCLOUD_API_KEY" />
+                <CloudProviderStatus label="9router" keyName="NINEROUTER_API_KEY" />
               </div>
             </SettingRow>
           </Section>
@@ -672,6 +729,9 @@ export function SettingsPage() {
             </SettingRow>
             <SettingRow label="Atlas Cloud" description="Models routed through Atlas Cloud">
               <ApiKeyInput keyName="ATLASCLOUD_API_KEY" placeholder="Atlas Cloud API key" />
+            </SettingRow>
+            <SettingRow label="9router (OpenCode)" description="Free OpenCode models via 9router">
+              <ApiKeyInput keyName="NINEROUTER_API_KEY" placeholder="sk-..." />
             </SettingRow>
           </Section>
 
@@ -861,41 +921,154 @@ export function SettingsPage() {
                 />
               </button>
             </SettingRow>
+            <SettingRow label="Microphone" description="Select audio input device for voice dictation (click Detect Mics if your external mic is missing)">
+              <div className="flex items-center gap-2">
+                <select
+                  value={settings.micDeviceId}
+                  onChange={(e) => { updateSettings({ micDeviceId: e.target.value }); showSaved(); }}
+                  className="px-2 py-1.5 rounded-lg text-sm cursor-pointer"
+                  style={{
+                    background: 'var(--color-bg-secondary)',
+                    border: '1px solid var(--color-border)',
+                    color: 'var(--color-text)',
+                    minWidth: '220px',
+                  }}
+                >
+                  <option value="">Default (system)</option>
+                  {micDevices.map((d, idx) => (
+                    <option key={d.deviceId || `mic-${idx}`} value={d.deviceId}>
+                      {d.label || `Microphone ${idx + 1} (grant access to show name)`}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  onClick={() => void refreshMicDevices(true)}
+                  className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium cursor-pointer shrink-0 transition-colors"
+                  style={{
+                    background: 'var(--color-accent-subtle)',
+                    border: '1px solid var(--color-border)',
+                    color: 'var(--color-accent)',
+                  }}
+                  title="Request mic permission and refresh connected microphones"
+                >
+                  <RefreshCw size={12} /> Detect Mics
+                </button>
+              </div>
+            </SettingRow>
+            <SettingRow label="Auto-submit on pause" description="Stop recording and send after a silence pause (when voice input is enabled)">
+              <button
+                onClick={() => { updateSettings({ autoSubmitOnPause: !settings.autoSubmitOnPause }); showSaved(); }}
+                className="relative w-11 h-6 rounded-full transition-colors cursor-pointer"
+                style={{
+                  background: settings.autoSubmitOnPause ? 'var(--color-accent)' : 'var(--color-bg-tertiary)',
+                }}
+              >
+                <span
+                  className="absolute top-0.5 left-0.5 w-5 h-5 rounded-full transition-transform bg-white"
+                  style={{
+                    transform: settings.autoSubmitOnPause ? 'translateX(20px)' : 'translateX(0)',
+                    boxShadow: '0 1px 3px rgba(0,0,0,0.2)',
+                  }}
+                />
+              </button>
+            </SettingRow>
+            {settings.autoSubmitOnPause && (
+              <SettingRow label="Pause duration" description="How long the silence must last before auto-submitting (ms)">
+                <select
+                  value={settings.silencePauseMs}
+                  onChange={(e) => { updateSettings({ silencePauseMs: parseInt(e.target.value) }); showSaved(); }}
+                  className="px-2 py-1.5 rounded-lg text-sm cursor-pointer"
+                  style={{
+                    background: 'var(--color-bg-secondary)',
+                    border: '1px solid var(--color-border)',
+                    color: 'var(--color-text)',
+                    minWidth: '160px',
+                  }}
+                >
+                  <option value={1000}>1 second</option>
+                  <option value={2000}>2 seconds</option>
+                  <option value={3000}>3 seconds</option>
+                  <option value={4000}>4 seconds</option>
+                  <option value={5000}>5 seconds</option>
+                </select>
+              </SettingRow>
+            )}
             <SettingRow label="Voice" description="Backend and voice used for spoken replies">
               <div className="flex items-center gap-2">
                 <span
                   className="w-2 h-2 rounded-full"
                   style={{
-                    background: ttsBackend?.available ? 'var(--color-success)' : 'var(--color-text-tertiary)',
+                    background: ttsStatus === 'ready' && ttsBackend?.available
+                      ? 'var(--color-success)' : 'var(--color-text-tertiary)',
                   }}
                 />
-                <span className="text-xs" style={{ color: 'var(--color-text-secondary)' }}>
-                  {ttsBackend === null ? 'Checking...'
-                    : ttsBackend.available ? `${ttsBackend.backend}${ttsBackend.voice_id ? ` / ${ttsBackend.voice_id}` : ''}`
-                    : 'Not configured'}
-                </span>
+                {ttsStatus === 'ready' && ttsBackend?.available && ttsVoices.length > 0 ? (
+                  <select
+                    value={settings.ttsVoiceId || ttsBackend.voice_id || ''}
+                    onChange={(e) => { updateSettings({ ttsVoiceId: e.target.value }); showSaved(); }}
+                    className="px-2 py-1.5 rounded-lg text-sm cursor-pointer"
+                    style={{
+                      background: 'var(--color-bg-secondary)',
+                      border: '1px solid var(--color-border)',
+                      color: 'var(--color-text)',
+                      minWidth: '200px',
+                    }}
+                  >
+                    {ttsVoices.map((v) => (
+                      <option key={v} value={v}>{v}</option>
+                    ))}
+                  </select>
+                ) : (
+                  <span className="text-xs" style={{ color: 'var(--color-text-secondary)' }}>
+                    {ttsStatus === 'checking' ? 'Checking...'
+                      : ttsStatus === 'error' ? `Backend unreachable${ttsError ? ` (${ttsError})` : ''}`
+                      : ttsBackend?.available ? `${ttsBackend.backend}${ttsBackend.voice_id ? ` / ${ttsBackend.voice_id}` : ''}`
+                      : 'Not configured'}
+                  </span>
+                )}
+                {(ttsStatus === 'error' || ttsStatus === 'unavailable') && (
+                  <button
+                    onClick={() => void loadTtsStatus()}
+                    className="flex items-center gap-1 px-2 py-1 rounded text-[10px] cursor-pointer"
+                    style={{ border: '1px solid var(--color-border)', color: 'var(--color-text-secondary)', background: 'var(--color-bg-secondary)' }}
+                  >
+                    <RefreshCw size={10} /> Retry
+                  </button>
+                )}
               </div>
             </SettingRow>
-            <SettingRow label="Backend status" description="Requires Whisper, Deepgram, or another speech backend">
+            <SettingRow label="Backend status" description="Microphone transcription backend (Whisper, Deepgram, etc.)">
               <div className="flex items-center gap-2">
                 <span
                   className="w-2 h-2 rounded-full"
                   style={{
-                    background: speechBackendAvailable === true ? 'var(--color-success)'
-                      : speechBackendAvailable === false ? 'var(--color-text-tertiary)'
-                      : 'var(--color-text-tertiary)',
+                    background: speechStatus === 'ready' && speechBackendAvailable === true
+                      ? 'var(--color-success)' : 'var(--color-text-tertiary)',
                   }}
                 />
                 <span className="text-xs" style={{ color: 'var(--color-text-secondary)' }}>
-                  {speechBackendAvailable === null ? 'Checking...'
-                    : speechBackendAvailable ? 'Available'
+                  {speechStatus === 'checking' ? 'Checking...'
+                    : speechStatus === 'error' ? 'Backend unreachable'
+                    : speechStatus === 'ready' && speechBackendAvailable ? 'Available'
                     : 'Not configured'}
                 </span>
+                {(speechStatus === 'error' || speechStatus === 'unavailable') && (
+                  <button
+                    onClick={() => void loadSpeechStatus()}
+                    className="flex items-center gap-1 px-2 py-1 rounded text-[10px] cursor-pointer"
+                    style={{ border: '1px solid var(--color-border)', color: 'var(--color-text-secondary)', background: 'var(--color-bg-secondary)' }}
+                  >
+                    <RefreshCw size={10} /> Retry
+                  </button>
+                )}
               </div>
             </SettingRow>
-            {!speechBackendAvailable && speechBackendAvailable !== null && (
+            {speechStatus !== 'checking' && !(speechStatus === 'ready' && speechBackendAvailable) && (
               <div className="text-xs mt-2 px-1" style={{ color: 'var(--color-text-tertiary)' }}>
-                Set up a speech backend to use voice input.
+                {speechStatus === 'error'
+                  ? 'The speech backend did not answer. It may still be starting — retry in a moment.'
+                  : 'Set up a speech backend to use voice input.'}
                 See the <a href="https://open-jarvis.github.io/OpenJarvis/user-guide/tools/" target="_blank" rel="noopener noreferrer" style={{ color: 'var(--color-accent)' }}>documentation</a> for details.
               </div>
             )}

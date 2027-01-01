@@ -1,5 +1,6 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
 import { Search, Cpu, X, Download, Loader2, Trash2, Check, Cloud, Key, Eye, EyeOff } from 'lucide-react';
+import { isCloudModelId } from '../lib/model-capabilities';
 import { useAppStore } from '../lib/store';
 import {
   pullModel,
@@ -80,6 +81,22 @@ const CLOUD_PROVIDERS: CloudProvider[] = [
       { id: 'atlascloud/Qwen/Qwen3-235B-A22B-Instruct-2507', desc: 'Qwen3 235B via Atlas Cloud' },
     ],
   },
+  {
+    name: '9router (OpenCode)',
+    envKey: 'NINEROUTER_API_KEY',
+    models: [
+      { id: 'oc/deepseek-v4.1-flash-free', desc: 'DeepSeek V4.1 Flash — free' },
+      { id: 'oc/mimo-v2.6-flash-free', desc: 'Mimo V2.6 Flash — free' },
+      { id: 'oc/nemotron-3.5-lightning-free', desc: 'Nemotron 3.5 Lightning — free' },
+      { id: 'oc/nemotron-3.5-super-vl-free', desc: 'Nemotron 3.5 Super VL — free' },
+      { id: 'oc/hy4-flash-free', desc: 'Hy4 Flash — free' },
+      { id: 'oc/muse-ember-1.1-free', desc: 'Muse Ember 1.1 — free' },
+      { id: 'oc/flint-v1.1-free', desc: 'Flint V1.1 — free' },
+      { id: 'oc/iceman-free', desc: 'Iceman — free' },
+      { id: 'oc/big-pickle', desc: 'Big Pickle — free' },
+      { id: 'my-combo', desc: 'My Combo — custom model' },
+    ],
+  },
 ];
 
 type Tab = 'installed' | 'catalogue' | 'cloud';
@@ -109,18 +126,40 @@ export function CommandPalette() {
   const installedIds = new Set(models.map((m) => m.id));
   const desktopKeyStorage = isTauri();
 
+  // 9router models (incl. my-combo) are routed directly and never come back
+  // from /v1/models, so surface them in the installed picker too when the
+  // 9router key is connected instead of hiding them on the Cloud Models tab.
+  const ninerouterModels =
+    CLOUD_PROVIDERS.find((p) => p.envKey === 'NINEROUTER_API_KEY')?.models ?? [];
+  const hasNinerouterKey = !!cloudKeyStatus['NINEROUTER_API_KEY'];
+
+  type PickerModel = { id: string; owned_by: string; desc?: string };
+  const installedPicker: PickerModel[] = (() => {
+    if (tab !== 'installed') return [];
+    const q = query.toLowerCase();
+    const cloud: PickerModel[] = hasNinerouterKey
+      ? ninerouterModels
+          .filter((m) => !installedIds.has(m.id))
+          .filter((m) => !q || m.id.toLowerCase().includes(q) || m.desc.toLowerCase().includes(q))
+          .map((m) => ({ id: m.id, owned_by: '9router', desc: m.desc }))
+      : [];
+    const local: PickerModel[] = (q
+      ? models.filter((m) => m.id.toLowerCase().includes(q))
+      : models
+    ).map((m) => ({ id: m.id, owned_by: m.owned_by }));
+    return [...cloud, ...local];
+  })();
+  const isCloudEntry = (m: PickerModel) =>
+    m.owned_by === 'litellm' || m.owned_by === '9router' || isCloudModelId(m.id);
+
   const refreshCloudKeyStatus = useCallback(async () => {
-    if (!desktopKeyStorage) {
-      setCloudKeyStatus({});
-      return;
-    }
     try {
       setCloudKeyStatus(await getCloudKeyStatus());
       setCloudKeyError(null);
     } catch (e: any) {
       setCloudKeyError(e?.message || 'Failed to read cloud key status');
     }
-  }, [desktopKeyStorage]);
+  }, []);
 
   const filtered = tab === 'installed'
     ? (query
@@ -254,17 +293,18 @@ export function CommandPalette() {
   };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
+    const pickerLength = tab === 'installed' ? installedPicker.length : filtered.length;
     if (e.key === 'Escape') {
       setCommandPaletteOpen(false);
     } else if (e.key === 'ArrowDown') {
       e.preventDefault();
-      setSelectedIdx((i) => Math.min(i + 1, filtered.length - 1));
+      setSelectedIdx((i) => Math.min(i + 1, Math.max(pickerLength - 1, 0)));
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
       setSelectedIdx((i) => Math.max(i - 1, 0));
-    } else if (e.key === 'Enter' && tab === 'installed' && filtered.length > 0) {
+    } else if (e.key === 'Enter' && tab === 'installed' && installedPicker.length > 0) {
       e.preventDefault();
-      const model = filtered[selectedIdx] as (typeof models)[number];
+      const model = installedPicker[Math.min(selectedIdx, installedPicker.length - 1)];
       handleSelect(model.id, model.owned_by);
     }
   };
@@ -356,17 +396,18 @@ export function CommandPalette() {
         {/* Results */}
         <div className="max-h-[400px] overflow-y-auto py-2">
           {tab === 'installed' ? (
-            filtered.length === 0 ? (
+            installedPicker.length === 0 ? (
               <div className="px-4 py-6 text-center text-sm" style={{ color: 'var(--color-text-tertiary)' }}>
                 {models.length === 0
                   ? 'No models available — switch to "Download" to get started'
                   : 'No matching models'}
               </div>
             ) : (
-              (filtered as typeof models).map((model, idx) => {
+              installedPicker.map((model, idx) => {
                 const isActive = model.id === selectedModel;
                 const isSelected = idx === selectedIdx;
                 const isDeleting = deleting === model.id;
+                const isCloud = isCloudEntry(model);
                 return (
                   <div
                     key={model.id}
@@ -379,7 +420,7 @@ export function CommandPalette() {
                       className="flex items-center gap-3 flex-1 min-w-0 text-left cursor-pointer"
                       style={{ background: 'none', border: 'none', padding: 0 }}
                     >
-                      {model.owned_by === 'litellm' ? (
+                      {isCloud ? (
                         <Cloud size={16} style={{ color: isActive ? 'var(--color-accent)' : 'var(--color-text-tertiary)' }} />
                       ) : (
                         <Cpu size={16} style={{ color: isActive ? 'var(--color-accent)' : 'var(--color-text-tertiary)' }} />
@@ -388,6 +429,11 @@ export function CommandPalette() {
                         <div className="text-sm truncate" style={{ color: isActive ? 'var(--color-accent)' : 'var(--color-text)', fontWeight: isActive ? 500 : 400 }}>
                           {model.id}
                         </div>
+                        {model.desc && (
+                          <div className="text-[10px] truncate" style={{ color: 'var(--color-text-tertiary)' }}>
+                            {model.desc}
+                          </div>
+                        )}
                       </div>
                       {isActive && (
                         <span className="text-[10px] px-2 py-0.5 rounded-full" style={{ background: 'var(--color-accent-subtle)', color: 'var(--color-accent)' }}>
@@ -395,7 +441,7 @@ export function CommandPalette() {
                         </span>
                       )}
                     </button>
-                    {model.owned_by !== 'litellm' && (
+                    {!isCloud && (
                       <button
                         onClick={() => handleDelete(model.id)}
                         disabled={isDeleting}
@@ -468,13 +514,16 @@ export function CommandPalette() {
               <div className="text-[11px] mb-3" style={{ color: 'var(--color-text-tertiary)' }}>
                 {desktopKeyStorage
                   ? 'Add your API keys to use cloud models. Keys are stored in secure desktop storage.'
-                  : 'Configure cloud provider keys in the server environment to use cloud models.'}
+                  : 'Add your API keys to use cloud models. Keys are stored on your local server.'}
               </div>
 
               {CLOUD_PROVIDERS.map((provider) => {
                 const key = apiKeys[provider.envKey] || '';
                 const hasSavedKey = !!cloudKeyStatus[provider.envKey];
-                const hasKey = hasSavedKey || !!key.trim();
+                // Only a key accepted by the server (validated with the
+                // provider) counts as connected — typing into the field must
+                // not flip the badge to "Connected" before it is saved.
+                const hasKey = hasSavedKey;
                 const isVisible = showKeys[provider.envKey];
                 const isSaving = savingKey === provider.envKey;
 
@@ -500,7 +549,7 @@ export function CommandPalette() {
                           onChange={(e) => setApiKeys((prev) => ({ ...prev, [provider.envKey]: e.target.value }))}
                           onBlur={() => handleKeyBlur(provider)}
                           placeholder={hasSavedKey ? 'Saved in secure storage' : provider.envKey}
-                          disabled={!desktopKeyStorage || isSaving}
+                          disabled={isSaving}
                           className="flex-1 text-xs px-2 py-1.5 bg-transparent outline-none font-mono"
                           style={{ color: 'var(--color-text)' }}
                         />
@@ -577,7 +626,7 @@ export function CommandPalette() {
           ) : tab === 'catalogue' ? (
             <span>Models are downloaded from the Ollama registry</span>
           ) : (
-            <span>API keys are stored locally and never sent to OpenJarvis servers</span>
+            <span>API keys are stored locally and never sent to MONSTAH!!! servers</span>
           )}
         </div>
       </div>

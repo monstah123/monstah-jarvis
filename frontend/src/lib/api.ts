@@ -1,4 +1,5 @@
 import type { ModelInfo, SavingsData, ServerInfo } from '../types';
+import { isCloudModelId } from './model-capabilities';
 import { SUPABASE_ANON_KEY, SUPABASE_URL } from './supabase';
 import { serializeToolCallArguments } from './tool-call';
 import { timeZoneHeaders } from './timezone';
@@ -18,7 +19,14 @@ export const isTauri = () => typeof window !== 'undefined' && !!window.__TAURI_I
 export type CloudKeyStatus = Record<string, boolean>;
 
 export async function getCloudKeyStatus(): Promise<CloudKeyStatus> {
-  if (!isTauri()) return {};
+  if (!isTauri()) {
+    // Browser mode: fetch from the server endpoint
+    try {
+      const res = await fetch(`${getBase()}/v1/cloud/keys`);
+      if (res.ok) return res.json();
+    } catch {}
+    return {};
+  }
   try {
     const { invoke } = await import('@tauri-apps/api/core');
     const rows = await invoke<Array<{ key: string; set: boolean }>>('get_cloud_key_status');
@@ -30,7 +38,23 @@ export async function getCloudKeyStatus(): Promise<CloudKeyStatus> {
 
 export async function saveCloudKey(keyName: string, keyValue: string): Promise<void> {
   if (!isTauri()) {
-    throw new Error('Cloud API keys can be saved in the desktop app only.');
+    // Browser mode: POST to server endpoint
+    const res = await fetch(`${getBase()}/v1/cloud/keys`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ keyName, keyValue }),
+    });
+    if (!res.ok) {
+      let detail = '';
+      try {
+        const body = await res.json();
+        detail = typeof body.detail === 'string' ? body.detail : '';
+      } catch {
+        // Keep the status-only message below when the body is not JSON.
+      }
+      throw new Error(detail || `Failed to save cloud key (HTTP ${res.status})`);
+    }
+    return;
   }
   try {
     const { invoke } = await import('@tauri-apps/api/core');
@@ -273,8 +297,10 @@ export async function deleteModel(modelName: string): Promise<void> {
 const _CLOUD_PREFIXES = ['gpt-', 'o1-', 'o3-', 'o4-', 'claude-', 'gemini-', 'openrouter/'];
 
 export async function preloadModel(modelName: string, owner?: string): Promise<void> {
-  // Cloud models don't need Ollama preloading
-  if (owner === 'litellm' || _CLOUD_PREFIXES.some(p => modelName.startsWith(p))) {
+  // Cloud models don't need Ollama preloading. isCloudModelId also covers the
+  // directly-routed router models (my-combo, oc/*, 9router/*, opencode/*)
+  // that never touch Ollama.
+  if (owner === 'litellm' || isCloudModelId(modelName) || _CLOUD_PREFIXES.some(p => modelName.startsWith(p))) {
     return;
   }
   // Trigger Ollama to load the model into memory (empty prompt, no generation).
@@ -441,6 +467,22 @@ export interface TtsHealth {
   reason?: string;
 }
 
+/**
+ * Build an abort signal that fails after *ms* while still forwarding an
+ * optional caller signal. Falls back gracefully in older browsers/test seams
+ * that lack AbortSignal.timeout/any.
+ */
+function withTimeoutSignal(ms: number, outer?: AbortSignal): AbortSignal | undefined {
+  const AS = (typeof AbortSignal !== 'undefined' ? AbortSignal : undefined) as
+    | (typeof AbortSignal & { timeout?: (ms: number) => AbortSignal; any?: (signals: AbortSignal[]) => AbortSignal })
+    | undefined;
+  if (!AS || typeof AS.timeout !== 'function') return outer;
+  const timeout = AS.timeout(ms);
+  if (!outer) return timeout;
+  if (typeof AS.any === 'function') return AS.any([outer, timeout]);
+  return outer;
+}
+
 export async function synthesizeSpeech(
   text: string,
   opts: { voiceId?: string; speed?: number; signal?: AbortSignal } = {},
@@ -449,7 +491,7 @@ export async function synthesizeSpeech(
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ text, voice_id: opts.voiceId, speed: opts.speed }),
-    signal: opts.signal,
+    signal: withTimeoutSignal(45000, opts.signal),
   });
   if (!res.ok) {
     let detail = '';
@@ -465,8 +507,23 @@ export async function synthesizeSpeech(
 }
 
 export async function fetchTtsHealth(): Promise<TtsHealth> {
-  const res = await apiFetch(`/v1/speech/tts/health`);
-  if (!res.ok) return { available: false };
+  const res = await apiFetch(`/v1/speech/tts/health`, {
+    signal: withTimeoutSignal(10000),
+  });
+  if (!res.ok) throw new Error(`Voice health check failed (${res.status})`);
+  return res.json();
+}
+
+export interface TtsVoices {
+  voices: string[];
+  backend?: string;
+}
+
+export async function fetchTtsVoices(): Promise<TtsVoices> {
+  const res = await apiFetch(`/v1/speech/tts/voices`, {
+    signal: withTimeoutSignal(10000),
+  });
+  if (!res.ok) throw new Error(`Voice list failed (${res.status})`);
   return res.json();
 }
 
@@ -478,8 +535,10 @@ export async function fetchSpeechHealth(): Promise<SpeechHealth> {
       return { available: false };
     }
   }
-  const res = await apiFetch(`/v1/speech/health`);
-  if (!res.ok) return { available: false };
+  const res = await apiFetch(`/v1/speech/health`, {
+    signal: withTimeoutSignal(10000),
+  });
+  if (!res.ok) throw new Error(`Speech health check failed (${res.status})`);
   return res.json();
 }
 

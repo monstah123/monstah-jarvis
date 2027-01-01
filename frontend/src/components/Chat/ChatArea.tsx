@@ -3,10 +3,23 @@ import { useNavigate } from 'react-router';
 import { MessageBubble } from './MessageBubble';
 import { InputArea } from './InputArea';
 import { StreamingDots } from './StreamingDots';
+import { MonstahCore, type MonstahCoreMode } from './MonstahCore';
+import { MonstahVoiceBar } from './MonstahVoiceBar';
+import { MonstahStatusRail } from './MonstahStatusRail';
+import type { SpeechState } from '../../hooks/useSpeech';
 import { useAppStore } from '../../lib/store';
 import { shouldAutoplayFinishedReply, useTtsStore } from '../../lib/tts';
 import { stripThinkTags } from '../../lib/message-text';
-import { Sparkles, PanelRightOpen, PanelRightClose, Database, MessageSquare, X } from 'lucide-react';
+import { PanelRightOpen, PanelRightClose, Database, MessageSquare, X, Volume2, VolumeX } from 'lucide-react';
+import {
+  isHudSoundEnabled,
+  setHudSoundEnabled,
+  playListeningSound,
+  playThinkingSound,
+  playSpeakingSound,
+  playWelcomeSequence,
+  registerAudioUnlock,
+} from '../../lib/monstahSounds';
 import { listConnectors } from '../../lib/connectors-api';
 
 function getGreeting(): string {
@@ -20,8 +33,15 @@ export function ChatArea() {
   const activeId = useAppStore((s) => s.activeId);
   const messages = useAppStore((s) => s.messages);
   const streamState = useAppStore((s) => s.streamState);
+  const selectedModel = useAppStore((s) => s.selectedModel);
   const systemPanelOpen = useAppStore((s) => s.systemPanelOpen);
   const toggleSystemPanel = useAppStore((s) => s.toggleSystemPanel);
+  const ttsState = useTtsStore((s) => s.state);
+  const ttsAvailable = useTtsStore((s) => s.available);
+  const [speechState, setSpeechState] = useState<SpeechState>('idle');
+  const [connectedCount, setConnectedCount] = useState<number | null>(null);
+  const [hudSoundsOn, setHudSoundsOn] = useState<boolean>(() => isHudSoundEnabled());
+  const prevCoreModeRef = useRef<MonstahCoreMode>('idle');
   const navigate = useNavigate();
   const listRef = useRef<HTMLDivElement>(null);
   const shouldAutoScroll = useRef(true);
@@ -66,24 +86,33 @@ export function ChatArea() {
 
     if (!last || last.role !== 'assistant' || activeId === null) return;
 
-    // Model loading may still be in flight when a fast reply completes. Wait
-    // for the probe, then confirm that this is still the active finished reply.
+    // Model/backend loading may still be in flight when a fast reply completes.
+    // Wait for the probe, retrying transient failures briefly, then confirm
+    // this is still the active finished reply before speaking it.
     const completedConversationId = activeId;
     const completedMessageId = last.id;
-    void tts.ensureHealth().then(() => {
-      const app = useAppStore.getState();
-      const currentTts = useTtsStore.getState();
-      const currentLast = app.messages[app.messages.length - 1];
-      if (app.activeId !== completedConversationId || app.streamState.isStreaming) return;
-      if (!app.settings.voiceOutputEnabled || !app.settings.voiceAutoplay) return;
-      if (currentLast?.id !== completedMessageId || currentTts.available !== true) return;
-      if (currentTts.autoSpokenId === completedMessageId) return;
-
-      const text = stripThinkTags(currentLast.content);
-      if (!text) return;
-      currentTts.markAutoSpoken(completedMessageId);
-      void currentTts.speak(completedMessageId, text);
-    });
+    void (async () => {
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        await tts.ensureHealth();
+        const app = useAppStore.getState();
+        const currentTts = useTtsStore.getState();
+        const currentLast = app.messages[app.messages.length - 1];
+        if (app.activeId !== completedConversationId || app.streamState.isStreaming) return;
+        if (!app.settings.voiceOutputEnabled || !app.settings.voiceAutoplay) return;
+        if (currentLast?.id !== completedMessageId) return;
+        if (currentTts.autoSpokenId === completedMessageId) return;
+        if (currentTts.available === true) {
+          const text = stripThinkTags(currentLast.content);
+          if (!text) return;
+          currentTts.markAutoSpoken(completedMessageId);
+          void currentTts.speak(completedMessageId, text);
+          return;
+        }
+        if (attempt < 3) {
+          await new Promise((resolve) => window.setTimeout(resolve, 1200));
+        }
+      }
+    })();
   }, [activeId, messages, streamState.isStreaming, isCurrentChatStreaming, voiceOutputEnabled, voiceAutoplay]);
   const currentStreamContent = isCurrentChatStreaming ? streamState.content : '';
 
@@ -93,8 +122,15 @@ export function ChatArea() {
 
   useEffect(() => {
     listConnectors()
-      .then((list) => setHasConnectedSources(list.some((c) => c.connected)))
-      .catch(() => setHasConnectedSources(null));
+      .then((list) => {
+        const count = list.filter((c) => c.connected).length;
+        setConnectedCount(count);
+        setHasConnectedSources(count > 0);
+      })
+      .catch(() => {
+        setConnectedCount(null);
+        setHasConnectedSources(null);
+      });
   }, []);
 
   useEffect(() => {
@@ -130,20 +166,75 @@ export function ChatArea() {
 
   const isEmpty = messages.length === 0 && !isCurrentChatStreaming;
 
+  const coreMode: MonstahCoreMode =
+    speechState === 'recording'
+      ? 'listening'
+      : speechState === 'transcribing' || isCurrentChatStreaming
+        ? 'thinking'
+        : ttsState === 'speaking' || ttsState === 'loading'
+          ? 'speaking'
+          : 'idle';
+
+  // Play robotic boot chime + spoken MONSTAH!!! welcome message once per launch
+  useEffect(() => {
+    const cleanup = registerAudioUnlock(() => {
+      const tts = useTtsStore.getState();
+      void tts.ensureHealth().finally(() => {
+        const latest = useTtsStore.getState();
+        void playWelcomeSequence(latest.speak, latest.available);
+      });
+    });
+    return cleanup;
+  }, []);
+
+  // Trigger distinct sci-fi sound cues when mode transitions
+  useEffect(() => {
+    const prev = prevCoreModeRef.current;
+    prevCoreModeRef.current = coreMode;
+    if (prev === coreMode || !hudSoundsOn) return;
+    if (coreMode === 'listening') playListeningSound();
+    else if (coreMode === 'thinking') playThinkingSound();
+    else if (coreMode === 'speaking') playSpeakingSound();
+  }, [coreMode, hudSoundsOn]);
+
+  const toggleHudSounds = useCallback(() => {
+    setHudSoundsOn((prev) => {
+      const next = !prev;
+      setHudSoundEnabled(next);
+      return next;
+    });
+  }, []);
+
   const PanelIcon = systemPanelOpen ? PanelRightClose : PanelRightOpen;
 
   return (
-    <div className="flex flex-col h-full">
-      {/* Toggle bar */}
-      <div className="flex items-center justify-end px-3 py-1.5 shrink-0">
-        <button
-          onClick={toggleSystemPanel}
-          className="p-1.5 rounded-md transition-colors cursor-pointer"
-          style={{ color: 'var(--color-text-tertiary)' }}
-          title={`${systemPanelOpen ? 'Hide' : 'Show'} system panel (${navigator.platform.includes('Mac') ? '⌘' : 'Ctrl'}+I)`}
-        >
-          <PanelIcon size={16} />
-        </button>
+    <div className="flex h-full w-full min-w-0 relative monstah-hud-backdrop">
+      <div className="flex flex-col flex-1 min-w-0 h-full">
+        {/* Toggle bar */}
+      <div className="flex items-center justify-between px-3 py-1.5 shrink-0">
+        <div>
+          {!isEmpty && <MonstahCore mode={coreMode} variant="compact" />}
+        </div>
+        <div className="flex items-center gap-1">
+          <button
+            onClick={toggleHudSounds}
+            className="p-1.5 rounded-md transition-colors cursor-pointer"
+            style={{ color: hudSoundsOn ? 'var(--color-accent)' : 'var(--color-text-tertiary)' }}
+            title={hudSoundsOn ? 'Mute HUD sounds' : 'Enable HUD sounds'}
+            aria-label={hudSoundsOn ? 'Mute HUD sounds' : 'Enable HUD sounds'}
+          >
+            {hudSoundsOn ? <Volume2 size={15} /> : <VolumeX size={15} />}
+          </button>
+          <button
+            onClick={toggleSystemPanel}
+            className="p-1.5 rounded-md transition-colors cursor-pointer"
+            style={{ color: systemPanelOpen ? 'var(--color-accent)' : 'var(--color-text-tertiary)' }}
+            title={`${systemPanelOpen ? 'Hide' : 'Show'} HUD status rail (${navigator.platform.includes('Mac') ? '⌘' : 'Ctrl'}+I)`}
+            aria-label={`${systemPanelOpen ? 'Hide' : 'Show'} HUD status rail`}
+          >
+            <PanelIcon size={16} />
+          </button>
+        </div>
       </div>
 
       {/* Data sources banner */}
@@ -181,46 +272,65 @@ export function ChatArea() {
         className="flex-1 overflow-y-auto"
       >
         {isEmpty ? (
-          <div className="flex flex-col items-center justify-center h-full px-4">
-            <div
-              className="w-12 h-12 rounded-2xl flex items-center justify-center mb-4"
-              style={{ background: 'var(--color-accent-subtle)', color: 'var(--color-accent)' }}
-            >
-              <Sparkles size={24} />
+          <div className="flex flex-col items-center justify-center min-h-full px-4 py-4">
+            <MonstahCore
+              mode={coreMode}
+              variant="hero"
+              modelName={selectedModel}
+              connectedCount={connectedCount}
+              voiceReady={ttsAvailable}
+            />
+
+            <div className="text-center mt-2 mb-4">
+              <h2
+                className="text-base font-semibold tracking-[0.08em]"
+                style={{ color: 'var(--color-text)', fontFamily: 'var(--font-display)' }}
+              >
+                {getGreeting()}
+              </h2>
+              <p className="text-xs text-center max-w-sm mt-1" style={{ color: 'var(--color-text-secondary)' }}>
+                Ask anything. MONSTAH!!! runs locally — private, fast, and always online.
+              </p>
             </div>
-            <h2 className="text-xl font-semibold mb-2" style={{ color: 'var(--color-text)' }}>
-              {getGreeting()}
-            </h2>
-            <p className="text-sm text-center max-w-sm mb-6" style={{ color: 'var(--color-text-secondary)' }}>
-              Ask anything. Your AI runs locally — private, fast, and always available.
-            </p>
 
             {/* Quick action hints */}
-            <div className="flex gap-3">
+            <div className="flex flex-wrap justify-center gap-3">
               <button
                 onClick={() => navigate('/data-sources')}
-                className="flex items-center gap-2 px-4 py-2.5 rounded-lg text-xs cursor-pointer transition-colors"
+                className="flex items-center gap-2 px-4 py-2 rounded-lg text-xs cursor-pointer transition-all backdrop-blur-md"
                 style={{
-                  background: 'var(--color-bg-secondary)',
-                  border: '1px solid var(--color-border)',
+                  background: 'rgba(5, 16, 13, 0.72)',
+                  border: '1px solid rgba(0, 255, 170, 0.22)',
                   color: 'var(--color-text-secondary)',
                 }}
-                onMouseEnter={(e) => (e.currentTarget.style.borderColor = 'var(--color-accent)')}
-                onMouseLeave={(e) => (e.currentTarget.style.borderColor = 'var(--color-border)')}
+                onMouseEnter={(e) => {
+                  e.currentTarget.style.borderColor = 'var(--color-accent)';
+                  e.currentTarget.style.boxShadow = '0 0 16px rgba(0, 255, 170, 0.2)';
+                }}
+                onMouseLeave={(e) => {
+                  e.currentTarget.style.borderColor = 'rgba(0, 255, 170, 0.22)';
+                  e.currentTarget.style.boxShadow = 'none';
+                }}
               >
                 <Database size={14} style={{ color: 'var(--color-accent)' }} />
                 Connect Data Sources
               </button>
               <button
                 onClick={() => { navigate('/data-sources'); setTimeout(() => window.dispatchEvent(new CustomEvent('switch-tab', { detail: 'messaging' })), 100); }}
-                className="flex items-center gap-2 px-4 py-2.5 rounded-lg text-xs cursor-pointer transition-colors"
+                className="flex items-center gap-2 px-4 py-2 rounded-lg text-xs cursor-pointer transition-all backdrop-blur-md"
                 style={{
-                  background: 'var(--color-bg-secondary)',
-                  border: '1px solid var(--color-border)',
+                  background: 'rgba(5, 16, 13, 0.72)',
+                  border: '1px solid rgba(0, 255, 170, 0.22)',
                   color: 'var(--color-text-secondary)',
                 }}
-                onMouseEnter={(e) => (e.currentTarget.style.borderColor = 'var(--color-accent)')}
-                onMouseLeave={(e) => (e.currentTarget.style.borderColor = 'var(--color-border)')}
+                onMouseEnter={(e) => {
+                  e.currentTarget.style.borderColor = 'var(--color-accent)';
+                  e.currentTarget.style.boxShadow = '0 0 16px rgba(0, 255, 170, 0.2)';
+                }}
+                onMouseLeave={(e) => {
+                  e.currentTarget.style.borderColor = 'rgba(0, 255, 170, 0.22)';
+                  e.currentTarget.style.boxShadow = 'none';
+                }}
               >
                 <MessageSquare size={14} style={{ color: 'var(--color-accent)' }} />
                 Set Up Messaging Channels
@@ -255,7 +365,10 @@ export function ChatArea() {
           </div>
         )}
       </div>
-      <InputArea />
+        <MonstahVoiceBar mode={coreMode} />
+        <InputArea onSpeechStateChange={setSpeechState} />
+      </div>
+      {systemPanelOpen && <MonstahStatusRail mode={coreMode} />}
     </div>
   );
 }

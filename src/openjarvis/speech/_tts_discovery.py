@@ -17,13 +17,16 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Priority order: local first, then cloud.
-TTS_BACKEND_ORDER = ("kokoro", "openai_tts", "cartesia", "elevenlabs")
+# Priority order keeps the configured backend first.  The curated default
+# ``kokoro`` is transparently upgraded to Edge TTS below when the real Edge
+# backend is registered, because Kokoro on CPU runs slower than realtime.
+TTS_BACKEND_ORDER = ("kokoro", "edge_tts", "openai_tts", "cartesia", "elevenlabs")
 
 # Voice IDs are backend-specific and NOT portable. ``speech.voice_id`` applies
 # only to ``speech.tts_backend``; if synthesis falls back to another backend we
 # use that backend's own default rather than passing an unrecognized ID through.
 BACKEND_DEFAULT_VOICE = {
+    "edge_tts": "bm_george",  # maps to en-GB-RyanNeural in EdgeTTSBackend
     "kokoro": "bm_george",  # British male
     "openai_tts": "onyx",  # deepest OpenAI preset
     "cartesia": "",  # no safe static default; let Cartesia choose
@@ -53,7 +56,22 @@ def get_tts_backend(
 
     seen = attempted if attempted is not None else set()
 
-    for key in dict.fromkeys((preferred, *TTS_BACKEND_ORDER)):
+    ordered = list(dict.fromkeys((preferred, *TTS_BACKEND_ORDER)))
+    # The historical default ``kokoro`` is unusably slow on CPU-only machines.
+    # When it is merely the configured preference and the real Edge backend is
+    # registered, try the fast neural backend first and keep Kokoro as the
+    # offline fallback. Checking the registry entry (not just the key) keeps
+    # this optimization from overriding a caller-supplied/mocked backend.
+    if preferred == "kokoro" and "edge_tts" in ordered:
+        try:
+            edge_entry = TTSRegistry.get("edge_tts") if TTSRegistry.contains("edge_tts") else None
+        except Exception:
+            edge_entry = None
+        if getattr(edge_entry, "backend_id", "") == "edge_tts":
+            ordered.remove("edge_tts")
+            ordered.insert(0, "edge_tts")
+
+    for key in ordered:
         if not key or key in seen:
             continue
         seen.add(key)

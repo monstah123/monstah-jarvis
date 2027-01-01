@@ -33,6 +33,17 @@ _MINIMAX_PREFIXES = ("MiniMax-",)
 # below — otherwise "atlascloud/openai/gpt-4.1-mini" is sent to OpenRouter.
 _ATLASCLOUD_PREFIX = "atlascloud/"
 
+# 9router (OpenCode free models) — prefix for routing
+_NINEROUTER_PREFIX = "9router/"
+# Also support "oc/" prefix for OpenCode models and "my-combo" as special model
+_NINEROUTER_MODEL_PREFIXES = ("oc/", "my-combo")
+
+# OpenCode — prefix for routing (opencode/* for models via OpenCode proxy)
+_OPENCODE_PREFIX = "opencode/"
+
+# FreeLLMAPI — prefix for routing
+_FREELLM_PREFIX = "freellmapi/"
+
 # HuggingFace orgs that host local-only quantised models — never route to cloud.
 _LOCAL_HF_ORGS = (
     "mlx-community/",
@@ -67,6 +78,8 @@ def _load_keys() -> dict[str, str]:
         "OPENROUTER_API_KEY",
         "MINIMAX_API_KEY",
         "ATLASCLOUD_API_KEY",
+        "NINEROUTER_API_KEY",
+        "FREELLM_API_KEY",
     ):
         val = os.environ.get(name)
         if val:
@@ -90,6 +103,15 @@ def get_provider(model: str) -> str | None:
         return "minimax"
     if model.startswith(_ATLASCLOUD_PREFIX):
         return "atlascloud"
+    # 9router / OpenCode models: "9router/*", "oc/*", or "my-combo"
+    if model.startswith(_NINEROUTER_PREFIX) or any(model.startswith(p) for p in _NINEROUTER_MODEL_PREFIXES):
+        return "ninerouter"
+    # OpenCode: "opencode/*"
+    if model.startswith(_OPENCODE_PREFIX):
+        return "opencode"
+    # FreeLLMAPI: "freellmapi/*"
+    if model.startswith(_FREELLM_PREFIX):
+        return "freellmapi"
     if any(model.startswith(org) for org in _LOCAL_HF_ORGS):
         return None  # local model, never route to cloud
     if "/" in model:  # openrouter format: "meta-llama/llama-3-8b"
@@ -122,7 +144,21 @@ def _to_openai_msgs(messages: Sequence[Message]) -> list[dict[str, Any]]:
     out = []
     for m in messages:
         role = m.role.value if hasattr(m.role, "value") else str(m.role)
-        out.append({"role": role, "content": m.content or ""})
+        entry = {"role": role, "content": m.content or ""}
+        if getattr(m, "tool_calls", None):
+            entry["tool_calls"] = [
+                {
+                    "id": tc.id,
+                    "type": "function",
+                    "function": {"name": tc.name, "arguments": tc.arguments},
+                }
+                for tc in m.tool_calls
+            ]
+        if getattr(m, "tool_call_id", None):
+            entry["tool_call_id"] = m.tool_call_id
+        if getattr(m, "name", None):
+            entry["name"] = m.name
+        out.append(entry)
     return out
 
 
@@ -441,5 +477,401 @@ async def stream_cloud(
         ):
             yield token
 
+    elif provider == "ninerouter":
+        keys = _load_keys()
+        api_key = keys.get("NINEROUTER_API_KEY", "")
+        if not api_key:
+            raise ValueError(
+                "NINEROUTER_API_KEY not set — add it in the Cloud Models tab"
+            )
+        # 9router uses OpenAI-compatible API
+        # Use local 9router by default (can override with NINEROUTER_BASE_URL env var)
+        base_url = os.environ.get("NINEROUTER_BASE_URL", "http://localhost:20128/v1")
+        # Strip the "9router/" prefix if present
+        clean_model = model.removeprefix(_NINEROUTER_PREFIX)
+        async for token in _stream_openai(
+            clean_model,
+            messages,
+            temperature,
+            max_tokens,
+            base_url=base_url,
+            api_key_name="NINEROUTER_API_KEY",
+        ):
+            yield token
+
+    elif provider == "freellmapi":
+        keys = _load_keys()
+        api_key = keys.get("FREELLM_API_KEY", "")
+        if not api_key:
+            raise ValueError(
+                "FREELLM_API_KEY not set — add it in the Cloud Models tab"
+            )
+        # FreeLLMAPI uses OpenAI-compatible API
+        # Default to local FreeLLMAPI server (can override with FREELLM_BASE_URL env var)
+        base_url = os.environ.get("FREELLM_BASE_URL", "http://127.0.0.1:3001/v1")
+        # Strip the "freellmapi/" prefix if present
+        clean_model = model.removeprefix(_FREELLM_PREFIX)
+        async for token in _stream_openai(
+            clean_model,
+            messages,
+            temperature,
+            max_tokens,
+            base_url=base_url,
+            api_key_name="FREELLM_API_KEY",
+        ):
+            yield token
+
+    elif provider == "opencode":
+        keys = _load_keys()
+        api_key = keys.get("NINEROUTER_API_KEY", "")
+        if not api_key:
+            raise ValueError(
+                "NINEROUTER_API_KEY not set — add it in the Cloud Models tab"
+            )
+        # OpenCode models route through 9router (OpenAI-compatible)
+        base_url = os.environ.get("NINEROUTER_BASE_URL", "http://localhost:20128/v1")
+        clean_model = model.removeprefix(_OPENCODE_PREFIX)
+        async for token in _stream_openai(
+            clean_model,
+            messages,
+            temperature,
+            max_tokens,
+            base_url=base_url,
+            api_key_name="NINEROUTER_API_KEY",
+        ):
+            yield token
+
     else:
         raise ValueError(f"Unknown cloud provider for model: {model!r}")
+
+
+async def generate_cloud(
+    model: str,
+    messages: Sequence[Message],
+    temperature: float = 0.7,
+    max_tokens: int = 1024,
+) -> str:
+    """Non-streaming wrapper that collects stream_cloud output."""
+    content = ""
+    async for token in stream_cloud(model, messages, temperature, max_tokens):
+        content += token
+    return content
+
+
+async def _stream_openai_with_tools(
+    model: str,
+    messages: Sequence[Message],
+    temperature: float,
+    max_tokens: int,
+    *,
+    tools: list[dict[str, Any]] | None = None,
+    base_url: str = "https://api.openai.com/v1",
+    api_key_name: str = "OPENAI_API_KEY",
+):
+    """Yield StreamChunks (content + tool_call deltas) from an OpenAI-compat API."""
+    from openjarvis.engine._stubs import StreamChunk
+
+    keys = _load_keys()
+    api_key = keys.get(api_key_name, "")
+    if not api_key:
+        raise ValueError(f"{api_key_name} not set — add it in the Cloud Models tab")
+
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": _to_openai_msgs(messages),
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "stream": True,
+    }
+    if tools:
+        payload["tools"] = tools
+        payload["tool_choice"] = "auto"
+
+    async with httpx.AsyncClient(timeout=180) as client:
+        async with client.stream(
+            "POST",
+            f"{base_url}/chat/completions",
+            json=payload,
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
+        ) as resp:
+            resp.raise_for_status()
+            async for line in resp.aiter_lines():
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(data)
+                except json.JSONDecodeError:
+                    continue
+                choice = (chunk.get("choices") or [{}])[0]
+                delta = choice.get("delta") or {}
+                finish = choice.get("finish_reason")
+                content = delta.get("content")
+                tool_calls = delta.get("tool_calls")
+                usage = chunk.get("usage")
+                if content or tool_calls or finish or usage:
+                    yield StreamChunk(
+                        content=content,
+                        tool_calls=tool_calls,
+                        finish_reason=finish,
+                        usage=usage,
+                    )
+
+
+async def stream_cloud_with_tools(
+    model: str,
+    messages: Sequence[Message],
+    tools: list[dict[str, Any]] | None = None,
+    temperature: float = 0.7,
+    max_tokens: int = 1024,
+):
+    """Stream a cloud response with optional tools, yielding StreamChunks."""
+    from openjarvis.engine._stubs import StreamChunk
+
+    provider = get_provider(model)
+    if provider == "ninerouter":
+        base_url = os.environ.get("NINEROUTER_BASE_URL", "http://localhost:20128/v1")
+        clean_model = model.removeprefix(_NINEROUTER_PREFIX)
+        async for chunk in _stream_openai_with_tools(
+            clean_model,
+            messages,
+            temperature,
+            max_tokens,
+            tools=tools,
+            base_url=base_url,
+            api_key_name="NINEROUTER_API_KEY",
+        ):
+            yield chunk
+    elif provider == "freellmapi":
+        base_url = os.environ.get("FREELLM_BASE_URL", "http://127.0.0.1:3001/v1")
+        clean_model = model.removeprefix(_FREELLM_PREFIX)
+        async for chunk in _stream_openai_with_tools(
+            clean_model,
+            messages,
+            temperature,
+            max_tokens,
+            tools=tools,
+            base_url=base_url,
+            api_key_name="FREELLM_API_KEY",
+        ):
+            yield chunk
+    elif provider == "opencode":
+        base_url = os.environ.get("NINEROUTER_BASE_URL", "http://localhost:20128/v1")
+        clean_model = model.removeprefix(_OPENCODE_PREFIX)
+        async for chunk in _stream_openai_with_tools(
+            clean_model,
+            messages,
+            temperature,
+            max_tokens,
+            tools=tools,
+            base_url=base_url,
+            api_key_name="NINEROUTER_API_KEY",
+        ):
+            yield chunk
+    elif provider == "openai":
+        async for chunk in _stream_openai_with_tools(
+            model,
+            messages,
+            temperature,
+            max_tokens,
+            tools=tools,
+            base_url="https://api.openai.com/v1",
+            api_key_name="OPENAI_API_KEY",
+        ):
+            yield chunk
+    elif provider == "openrouter":
+        async for chunk in _stream_openai_with_tools(
+            _openrouter_model_id(model),
+            messages,
+            temperature,
+            max_tokens,
+            tools=tools,
+            base_url="https://openrouter.ai/api/v1",
+            api_key_name="OPENROUTER_API_KEY",
+        ):
+            yield chunk
+    elif provider == "atlascloud":
+        async for chunk in _stream_openai_with_tools(
+            model.removeprefix(_ATLASCLOUD_PREFIX),
+            messages,
+            temperature,
+            max_tokens,
+            tools=tools,
+            base_url="https://api.atlascloud.ai/v1",
+            api_key_name="ATLASCLOUD_API_KEY",
+        ):
+            yield chunk
+    elif provider == "minimax":
+        async for chunk in _stream_openai_with_tools(
+            model,
+            messages,
+            temperature,
+            max_tokens,
+            tools=tools,
+            base_url="https://api.minimax.io/v1",
+            api_key_name="MINIMAX_API_KEY",
+        ):
+            yield chunk
+    else:
+        # Providers with non-OpenAI streaming (anthropic/google) or no tool
+        # support: fall back to plain content streaming as StreamChunks.
+        async for token in stream_cloud(model, messages, temperature, max_tokens):
+            yield StreamChunk(content=token)
+        yield StreamChunk(finish_reason="stop")
+
+
+async def _cloud_chat_completion(
+    model: str,
+    messages: Sequence[Message],
+    tools: list[dict[str, Any]] | None,
+    temperature: float = 0.7,
+    max_tokens: int = 1024,
+) -> dict[str, Any]:
+    """Single-turn cloud chat completion with optional tools.
+
+    Returns the full OpenAI-compatible response dict (with choices, usage, etc.).
+    """
+    keys = _load_keys()
+    provider = get_provider(model)
+    if provider == "ninerouter":
+        api_key = keys.get("NINEROUTER_API_KEY", "")
+        if not api_key:
+            raise ValueError("NINEROUTER_API_KEY not set")
+        base_url = os.environ.get("NINEROUTER_BASE_URL", "http://localhost:20128/v1")
+        clean_model = model.removeprefix(_NINEROUTER_PREFIX)
+        payload = {
+            "model": clean_model,
+            "messages": _to_openai_msgs(messages),
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "stream": False,
+        }
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = "auto"
+        async with httpx.AsyncClient(timeout=180) as client:
+            resp = await client.post(
+                f"{base_url}/chat/completions",
+                json=payload,
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                },
+            )
+            resp.raise_for_status()
+            return resp.json()
+    elif provider == "freellmapi":
+        api_key = keys.get("FREELLM_API_KEY", "")
+        if not api_key:
+            raise ValueError("FREELLM_API_KEY not set")
+        base_url = os.environ.get("FREELLM_BASE_URL", "http://127.0.0.1:3001/v1")
+        clean_model = model.removeprefix(_FREELLM_PREFIX)
+        payload = {
+            "model": clean_model,
+            "messages": _to_openai_msgs(messages),
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "stream": False,
+        }
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = "auto"
+        async with httpx.AsyncClient(timeout=180) as client:
+            resp = await client.post(
+                f"{base_url}/chat/completions",
+                json=payload,
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                },
+            )
+            resp.raise_for_status()
+            return resp.json()
+    elif provider == "opencode":
+        api_key = keys.get("NINEROUTER_API_KEY", "")
+        if not api_key:
+            raise ValueError("NINEROUTER_API_KEY not set")
+        base_url = os.environ.get("NINEROUTER_BASE_URL", "http://localhost:20128/v1")
+        clean_model = model.removeprefix(_OPENCODE_PREFIX)
+        payload = {
+            "model": clean_model,
+            "messages": _to_openai_msgs(messages),
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "stream": False,
+        }
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = "auto"
+        async with httpx.AsyncClient(timeout=180) as client:
+            resp = await client.post(
+                f"{base_url}/chat/completions",
+                json=payload,
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                },
+            )
+            resp.raise_for_status()
+            return resp.json()
+    else:
+        # Fallback to plain generate_cloud for other providers (no tools support)
+        content = await generate_cloud(model, messages, temperature, max_tokens)
+        return {
+            "choices": [{"message": {"role": "assistant", "content": content}}],
+            "usage": {},
+        }
+
+
+async def generate_cloud_with_tools(
+    model: str,
+    messages: Sequence[Message],
+    tools: list[dict[str, Any]] | None,
+    temperature: float = 0.7,
+    max_tokens: int = 1024,
+    max_turns: int = 5,
+) -> dict[str, Any]:
+    """Non-streaming cloud generation with tool-calling loop.
+
+    Returns a dict with keys: "content", "tool_calls", "usage", "finish_reason".
+    """
+    current_messages = list(messages)
+    tool_specs = tools or []
+
+    for _turn in range(max_turns):
+        data = await _cloud_chat_completion(
+            model, current_messages, tool_specs, temperature, max_tokens
+        )
+        choices = data.get("choices", [])
+        if not choices:
+            return {"content": "", "tool_calls": [], "usage": data.get("usage", {}), "finish_reason": "error"}
+
+        choice = choices[0]
+        msg = choice.get("message", {})
+        content = msg.get("content") or ""
+        tool_calls = msg.get("tool_calls", [])
+
+        if not tool_calls:
+            return {
+                "content": content,
+                "tool_calls": [],
+                "usage": data.get("usage", {}),
+                "finish_reason": choice.get("finish_reason", "stop"),
+            }
+
+        # Tool calls found - we return them for the caller to execute
+        # The caller (agent handler) will execute tools and call this again
+        # with updated messages
+        return {
+            "content": content,
+            "tool_calls": tool_calls,
+            "usage": data.get("usage", {}),
+            "finish_reason": "tool_calls",
+        }
+
+    return {"content": "", "tool_calls": [], "usage": {}, "finish_reason": "max_turns"}

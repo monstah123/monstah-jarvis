@@ -24,6 +24,8 @@ from rich.console import Console
 
 from openjarvis.core.config import DEFAULT_CONFIG_DIR
 from openjarvis.security.file_utils import secure_write_json
+from openjarvis.speech._tts_discovery import get_tts_backend
+from openjarvis.speech.voice_io import play_wav
 
 # Records the frontend this command started, so a later run can tell its own
 # leftover dev server apart from an unrelated application holding the port.
@@ -574,6 +576,18 @@ def gui(frontend_port: int, api_port: int, no_server: bool, no_browser: bool) ->
         console.print(f"[green]OpenJarvis graphical mode is ready:[/green] {url}")
         if not no_browser:
             webbrowser.open(url)
+
+        # Startup greeting via TTS (Kokoro)
+        try:
+            backend = get_tts_backend("kokoro")
+            greeting = (
+                "MONSTAH!!! online. Machine Operating Network System and Task AI Host initialized. "
+                "Standing by for your command."
+            )
+            result = backend.synthesize(greeting, voice_id="bm_george", speed=1.0)
+            play_wav(result.audio, sample_rate=result.sample_rate)
+        except Exception:
+            pass  # Non-blocking; TTS is best-effort
 
         watch_api = _api_healthy(api_port)
         failures = 0

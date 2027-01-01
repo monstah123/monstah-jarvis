@@ -61,4 +61,24 @@ describe('setModels', () => {
 
     expect(useAppStore.getState().selectedModel).toBe('qwen3.5:4b');
   });
+
+  it('keeps a selected cloud model when the installed list refreshes', async () => {
+    const { useAppStore } = await import('./store');
+    useAppStore.getState().setSelectedModel('my-combo');
+
+    useAppStore.getState().setModels([model('bigcode/starcoder2-15b')]);
+
+    expect(useAppStore.getState().selectedModel).toBe('my-combo');
+  });
+
+  it('restores a persisted cloud model selection after reload', async () => {
+    const first = await import('./store');
+    first.useAppStore.getState().setSelectedModel('oc/big-pickle');
+
+    vi.resetModules();
+    const { useAppStore } = await import('./store');
+    useAppStore.getState().setModels([model('bigcode/starcoder2-15b')]);
+
+    expect(useAppStore.getState().selectedModel).toBe('oc/big-pickle');
+  });
 });
