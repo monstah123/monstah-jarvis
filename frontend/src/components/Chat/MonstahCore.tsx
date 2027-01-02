@@ -165,6 +165,8 @@ export function MonstahCore({
     memory_total_gb: number;
   } | null>(null);
   const [refreshingMem, setRefreshingMem] = useState(false);
+  const [freedLabel, setFreedLabel] = useState<string | null>(null);
+  const freedTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     if (variant !== 'hero') return;
@@ -203,6 +205,17 @@ export function MonstahCore({
         if (typeof data.cpu_percent === 'number') {
           setSysStats(data);
         }
+        const mb = typeof data.freed_mb === 'number' ? data.freed_mb : 0;
+        const objs = typeof data.freed_objects === 'number' ? data.freed_objects : 0;
+        const label =
+          mb >= 1
+            ? `Freed ${mb.toFixed(mb >= 100 ? 0 : 1)} MB`
+            : objs > 0
+              ? `Freed ${objs} obj · clean`
+              : 'Freed 0 MB · clean';
+        setFreedLabel(label);
+        if (freedTimerRef.current !== null) window.clearTimeout(freedTimerRef.current);
+        freedTimerRef.current = window.setTimeout(() => setFreedLabel(null), 4500);
       }
     } catch {
       // ignore transient error
@@ -210,6 +223,12 @@ export function MonstahCore({
       window.setTimeout(() => setRefreshingMem(false), 350);
     }
   };
+
+  useEffect(() => {
+    return () => {
+      if (freedTimerRef.current !== null) window.clearTimeout(freedTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     modeRef.current = mode;
@@ -715,14 +734,17 @@ export function MonstahCore({
           <MeterTelemetryCard
             label="MEMORY"
             status={
-              sysStats
-                ? `${sysStats.memory_used_gb.toFixed(1)} / ${sysStats.memory_total_gb.toFixed(0)} GB`
-                : 'RAM usage'
+              freedLabel
+                ? freedLabel
+                : sysStats
+                  ? `${sysStats.memory_used_gb.toFixed(1)} / ${sysStats.memory_total_gb.toFixed(0)} GB`
+                  : 'RAM usage'
             }
             percent={sysStats?.memory_percent ?? null}
             value={sysStats ? `${sysStats.memory_percent.toFixed(1)}%` : '—'}
             onRefresh={() => void handleRefreshMemory()}
             refreshing={refreshingMem}
+            statusHighlight={Boolean(freedLabel)}
           />
         </div>
       </div>
@@ -794,6 +816,7 @@ function MeterTelemetryCard({
   onRefresh,
   onClick,
   refreshing = false,
+  statusHighlight = false,
 }: {
   label: string;
   status: string;
@@ -802,6 +825,7 @@ function MeterTelemetryCard({
   onRefresh?: () => void;
   onClick?: () => void;
   refreshing?: boolean;
+  statusHighlight?: boolean;
 }) {
   const pct = percent === null ? 0 : Math.max(0, Math.min(100, percent));
   const barColor = pct >= 90 ? '#ff2e4c' : pct >= 70 ? '#ffd60a' : '#00ffaa';
@@ -856,8 +880,8 @@ function MeterTelemetryCard({
       </div>
       <div className="flex items-center justify-between gap-2">
         <span
-          className="text-[9px] uppercase tracking-[0.12em] truncate"
-          style={{ color: 'var(--color-text-tertiary)' }}
+          className="text-[9px] uppercase tracking-[0.12em] truncate font-medium transition-colors"
+          style={{ color: statusHighlight ? '#00ffaa' : 'var(--color-text-tertiary)' }}
         >
           {status}
         </span>

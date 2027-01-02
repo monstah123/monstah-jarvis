@@ -1468,14 +1468,28 @@ async def get_system_stats() -> Dict[str, Any]:
 async def refresh_system_memory() -> Dict[str, Any]:
     try:
         import gc
+        import sys
         import psutil
 
+        before_used = psutil.virtual_memory().used
         freed_objects = gc.collect()
+
+        # On Windows, gently ask the OS to trim unused working-set pages for this process
+        if sys.platform == "win32":
+            try:
+                import ctypes
+                ctypes.windll.psapi.EmptyWorkingSet(ctypes.windll.kernel32.GetCurrentProcess())
+            except Exception:
+                pass
+
         vm = psutil.virtual_memory()
         cpu = psutil.cpu_percent(interval=0.1)
+        freed_bytes = max(0, before_used - vm.used)
+        freed_mb = round(freed_bytes / (1024 ** 2), 1)
         return {
             "status": "refreshed",
             "freed_objects": freed_objects,
+            "freed_mb": freed_mb,
             "cpu_percent": round(float(cpu), 1),
             "memory_percent": round(float(vm.percent), 1),
             "memory_used_gb": round(vm.used / (1024 ** 3), 1),
